@@ -3505,7 +3505,7 @@ def main():
         import pyi_splash
         pyi_splash.update_text("Loading Research Studio...")
         pyi_splash.close()
-    except ImportError:
+    except Exception:
         pass
 
     start_background_bridge()
