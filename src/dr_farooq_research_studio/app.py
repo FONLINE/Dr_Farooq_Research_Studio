@@ -1,6 +1,7 @@
 import base64
 from collections import OrderedDict
 import datetime
+import faulthandler
 import hashlib
 import hmac
 import http.server
@@ -126,80 +127,75 @@ def get_or_create_bridge_token():
 BRIDGE_TOKEN = get_or_create_bridge_token()
 
 
+MUPDF_LOCK = threading.Lock()
+
+
 class PDFPageCache:
     """Thread-safe LRU cache for open PyMuPDF documents and rendered JPEG pages."""
 
     def __init__(self, max_docs=3, max_pages=36):
         self.max_docs = max_docs
         self.max_pages = max_pages
-        self._lock = threading.Lock()
-        self._docs = OrderedDict()   # path -> (mtime, doc, doc_lock)
+        self._docs = OrderedDict()   # path -> (mtime, doc)
         self._pages = OrderedDict()  # (path, mtime, p_idx, scale) -> (total_pages, b64)
 
     def _get_doc(self, path, mtime):
-        with self._lock:
-            entry = self._docs.get(path)
-            if entry is not None:
-                cached_mtime, doc, doc_lock = entry
-                if cached_mtime == mtime and not doc.is_closed:
-                    self._docs.move_to_end(path)
-                    return doc, doc_lock
-                try:
-                    doc.close()
-                except Exception:
-                    pass
-                self._docs.pop(path, None)
+        entry = self._docs.get(path)
+        if entry is not None:
+            cached_mtime, doc = entry
+            if cached_mtime == mtime and not doc.is_closed:
+                self._docs.move_to_end(path)
+                return doc
+            try:
+                doc.close()
+            except Exception:
+                pass
+            self._docs.pop(path, None)
 
         doc = pymupdf.open(path)
-        doc_lock = threading.Lock()
-        with self._lock:
-            self._docs[path] = (mtime, doc, doc_lock)
-            self._docs.move_to_end(path)
-            while len(self._docs) > self.max_docs:
-                _, (_, old_doc, old_lock) = self._docs.popitem(last=False)
-                with old_lock:
-                    try:
-                        old_doc.close()
-                    except Exception:
-                        pass
-        return doc, doc_lock
+        self._docs[path] = (mtime, doc)
+        self._docs.move_to_end(path)
+        while len(self._docs) > self.max_docs:
+            _, (_, old_doc) = self._docs.popitem(last=False)
+            try:
+                old_doc.close()
+            except Exception:
+                pass
+        return doc
 
     def render_page(self, path, page_num, scale=1.6, jpg_quality=82):
-        mtime = os.path.getmtime(path)
-        doc, doc_lock = self._get_doc(path, mtime)
-        with doc_lock:
+        with MUPDF_LOCK:
+            mtime = os.path.getmtime(path)
+            doc = self._get_doc(path, mtime)
             total_pages = len(doc)
             if total_pages == 0:
                 raise ValueError("PDF has 0 pages.")
             p_idx = max(0, min(total_pages - 1, page_num - 1))
             cache_key = (path, mtime, p_idx, scale)
-            with self._lock:
-                if cache_key in self._pages:
-                    self._pages.move_to_end(cache_key)
-                    t_pages, img_b64 = self._pages[cache_key]
-                    return p_idx + 1, t_pages, img_b64
+            if cache_key in self._pages:
+                self._pages.move_to_end(cache_key)
+                t_pages, img_b64 = self._pages[cache_key]
+                return p_idx + 1, t_pages, img_b64
 
             pix = doc[p_idx].get_pixmap(matrix=pymupdf.Matrix(scale, scale))
             img_b64 = base64.b64encode(pix.tobytes("jpeg", jpg_quality=jpg_quality)).decode("utf-8")
 
-        with self._lock:
             self._pages[cache_key] = (total_pages, img_b64)
             self._pages.move_to_end(cache_key)
             while len(self._pages) > self.max_pages:
                 self._pages.popitem(last=False)
 
-        return p_idx + 1, total_pages, img_b64
+            return p_idx + 1, total_pages, img_b64
 
     def invalidate_path(self, path):
-        with self._lock:
+        with MUPDF_LOCK:
             entry = self._docs.pop(path, None)
             if entry is not None:
-                _, doc, doc_lock = entry
-                with doc_lock:
-                    try:
-                        doc.close()
-                    except Exception:
-                        pass
+                _, doc = entry
+                try:
+                    doc.close()
+                except Exception:
+                    pass
             stale_keys = [k for k in self._pages if k[0] == path]
             for k in stale_keys:
                 self._pages.pop(k, None)
@@ -2742,7 +2738,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(404, {"status": "error", "text": ""})
                 return
             try:
-                with pymupdf.open(target_path) as doc:
+                with MUPDF_LOCK, pymupdf.open(target_path) as doc:
                     p_idx = max(0, min(len(doc) - 1, page_num - 1))
                     ocr_cache = load_database(OCR_CACHE_FILE)
                     txt, mode = get_page_text_hybrid(doc, p_idx, target_path, ocr_cache, allow_live_ocr=True, page_limit=9999)
@@ -2766,7 +2762,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(404, {"status": "error", "message": "File not found."})
                 return
             try:
-                with pymupdf.open(target_path) as doc:
+                with MUPDF_LOCK, pymupdf.open(target_path) as doc:
                     p_idx = max(0, min(len(doc) - 1, page_num - 1))
                     page = doc[p_idx]
                     rect = page.rect
@@ -3275,20 +3271,36 @@ class ResearchStudioGUI:
         )
         if not selected:
             return
-        try:
-            with open(selected, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict) or len(data) == 0:
-                messagebox.showerror("Invalid Database", "The selected JSON file is empty or not a valid library database.")
-                return
-            if Path(selected).resolve() != Path(DB_FILE).resolve():
-                DATA_DIR.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(selected, DB_FILE)
-            self.refresh_status_bar()
-            self.log(f"Loaded existing database ({len(data):,} indexed files) from: {selected}")
-            self.rebuild_studio_html()
-        except Exception as e:
-            messagebox.showerror("Import Error", f"Could not load database:\n{e}")
+        self.is_busy = True
+        self.log(f"Importing database from: {selected} ...")
+
+        def _import_worker():
+            try:
+                with open(selected, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict) or len(data) == 0:
+                    self.root.after(0, lambda: messagebox.showerror("Invalid Database", "The selected JSON file is empty or not a valid library database."))
+                    return
+                if Path(selected).resolve() != Path(DB_FILE).resolve():
+                    DATA_DIR.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(selected, DB_FILE)
+                count = len(data)
+                ocr_status = "Ready" if TESSERACT_READY else "Optional"
+                self.root.after(0, lambda: self.status_lbl.config(
+                    text=f"Database: {count:,} Indexed Files  |  Urdu OCR: {ocr_status}  |  Data: {DATA_DIR}"
+                ))
+                self.log(f"Loaded {count:,} indexed files. Rebuilding Studio HTML...")
+                generate_html_interface(data)
+                data.clear()
+                self.log("Studio HTML ready! Opening in browser...")
+                webbrowser.open(path_to_file_uri(HTML_OUTPUT))
+            except Exception as e:
+                err_msg = str(e)
+                self.root.after(0, lambda: messagebox.showerror("Import Error", f"Could not load database:\n{err_msg}"))
+            finally:
+                self.is_busy = False
+
+        threading.Thread(target=_import_worker, daemon=True).start()
 
     def rebuild_studio_html(self):
         if self.is_busy:
@@ -3538,8 +3550,22 @@ class ResearchStudioGUI:
         threading.Thread(target=_ocr, daemon=True).start()
 
 
+_CRASH_LOG_FH = None
+
+
+def enable_crash_diagnostics():
+    global _CRASH_LOG_FH
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _CRASH_LOG_FH = open(DATA_DIR / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=_CRASH_LOG_FH, all_threads=True)
+    except Exception:
+        pass
+
+
 def main():
     global MAIN_TK_ROOT
+    enable_crash_diagnostics()
     try:
         import pyi_splash
         pyi_splash.update_text("Loading Research Studio...")
