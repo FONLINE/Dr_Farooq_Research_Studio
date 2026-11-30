@@ -205,6 +205,59 @@ class PDFPageCache:
 PDF_CACHE = PDFPageCache()
 
 
+import urllib.request
+
+TESSDATA_DIR = DATA_DIR / "tessdata"
+
+
+def ensure_urdu_tessdata():
+    """Ensure urd.traineddata & ara.traineddata exist locally so Urdu OCR always works."""
+    try:
+        TESSDATA_DIR.mkdir(parents=True, exist_ok=True)
+        urls = {
+            "urd.traineddata": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/urd.traineddata",
+            "ara.traineddata": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/ara.traineddata",
+        }
+        for fname, url in urls.items():
+            dest = TESSDATA_DIR / fname
+            if not dest.is_file() or dest.stat().st_size < 100000:
+                urllib.request.urlretrieve(url, str(dest))
+        return (TESSDATA_DIR / "urd.traineddata").is_file()
+    except Exception:
+        return (TESSDATA_DIR / "urd.traineddata").is_file()
+
+
+def get_tesseract_ocr_args():
+    """Return (lang_str, extra_config) using local TESSDATA_DIR if Urdu pack is stored there."""
+    urd_local = TESSDATA_DIR / "urd.traineddata"
+    if urd_local.is_file():
+        tdir = str(TESSDATA_DIR).replace("\\", "/")
+        langs = "urd+ara" if (TESSDATA_DIR / "ara.traineddata").is_file() else "urd"
+        return langs, f'--tessdata-dir "{tdir}" --psm 6'
+    try:
+        avail = set(pytesseract.get_languages(config=""))
+        if "urd" in avail:
+            return ("urd+ara+eng" if "ara" in avail else "urd+eng"), "--psm 6"
+        if "ara" in avail:
+            return "ara+eng", "--psm 6"
+    except Exception:
+        pass
+    return "eng", "--psm 6"
+
+
+def preprocess_pil_for_urdu_ocr(pil_img):
+    """Enhance contrast, upscale, and sharpen scanned Nastaliq pages for cleaner OCR."""
+    from PIL import ImageEnhance, ImageFilter
+    gray = pil_img.convert("L")
+    w, h = gray.size
+    if w < 1600:
+        scale = min(2.2, 1800 / max(1, w))
+        gray = gray.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    gray = ImageEnhance.Contrast(gray).enhance(1.75)
+    gray = gray.filter(ImageFilter.SHARPEN)
+    return gray
+
+
 def configure_tesseract():
     if not HAS_OCR_LIBS:
         return False
@@ -1021,6 +1074,7 @@ def generate_html_interface(db):
         <button id="btnDup" onclick="setFilter('dup', this)">Duplicates</button>
         <button id="btnMultiToggle" onclick="toggleMultiSelectMode()">☑️ Multi-Select</button>
         <button class="bib-btn" onclick="generateBibliography(false)">📚 Bibliography</button>
+        <button onclick="openConcordanceModal()" style="background:#5e35b1; color:#fff; font-weight:bold;" title="Search concepts & thinkers across all books and build an interactive Knowledge Graph">🧠 Concordance</button>
         <button id="resumeBookBtn" onclick="resumeLastBook()" style="background:#6a1b9a; color:#fff; font-weight:bold; display:none;" title="Continue reading your last opened book">📖 Resume Book</button>
         <button id="btnResetFilters" type="button" onclick="resetAllFilters()" style="background:#455a64; color:#fff; font-weight:bold;" title="Clear search, all dropdown filters, and selection, then return to Page 1">🔄 Reset Filters</button>
     </div>
@@ -1083,6 +1137,32 @@ def generate_html_interface(db):
             <button onclick="forceCloseModal()" style="background:#c62828;">✖ Close</button>
         </div>
         <div class="modal-body" id="modalBody"></div>
+    </div>
+</div>
+
+<!-- CONCEPTUAL CONCORDANCE & KNOWLEDGE GRAPH MODAL -->
+<div class="modal-overlay" id="concordanceModal" onclick="if(event.target.id==='concordanceModal') this.classList.remove('open')">
+    <div class="modal-box" style="max-width:560px;" onclick="event.stopPropagation()">
+        <div class="modal-header">
+            <strong style="color:#b39ddb; font-size:17px;">🧠 Conceptual Concordance &amp; Knowledge Graph</strong>
+            <button onclick="document.getElementById('concordanceModal').classList.remove('open')" style="background:#c62828;">✖ Close</button>
+        </div>
+        <div style="padding:18px; display:flex; flex-direction:column; gap:12px;">
+            <p style="margin:0; font-size:13.5px; color:#b0bec5;">
+                Enter concepts, terms, or thinkers separated by commas (Urdu or English) to extract contextual citations and map their co-occurrence across your library:
+            </p>
+            <input type="text" id="concTermsInput" placeholder="e.g. ردِ تشکیل, سوسئیر, معنی  OR  Marx, Hegel, History" style="width:100%; padding:10px 14px; border-radius:10px; border:1px solid #4db6ac; background:#0c0e12; color:#fff; font-size:14.5px; direction:auto;">
+            <input type="text" id="concFilterInput" placeholder="Optional: Filter by folder or book title keyword (leave blank for ALL)" style="width:100%; padding:9px 14px; border-radius:10px; border:1px solid #374151; background:#0c0e12; color:#fff; font-size:13.5px; direction:auto;">
+            <label style="font-size:13px; color:#cfd8dc; display:flex; align-items:center; gap:8px; cursor:pointer;">
+                <input type="checkbox" id="concLiveOcrCb">
+                <span>Also run live Urdu/English OCR on unindexed scanned PDFs (first 15 pages per book)</span>
+            </label>
+            <div id="concStatusMsg" style="font-size:13px; color:#ffd54f; min-height:20px;"></div>
+            <div style="display:flex; gap:10px; justify-content:flex-end;">
+                <button onclick="document.getElementById('concordanceModal').classList.remove('open')" style="background:#37474f;">Cancel</button>
+                <button id="concRunBtn" onclick="submitWebConcordance()" style="background:#5e35b1; color:#fff; font-weight:bold; padding:9px 18px;">🚀 Build Knowledge Graph</button>
+            </div>
+        </div>
     </div>
 </div>
 
@@ -2684,6 +2764,41 @@ function resetAllFilters() {{
     resetAndFilter(1);
     window.scrollTo({{ top: 0, behavior: 'smooth' }});
 }}
+function openConcordanceModal() {{
+    const m = document.getElementById('concordanceModal');
+    if (m) {{
+        document.getElementById('concStatusMsg').innerText = '';
+        m.classList.add('open');
+        setTimeout(() => document.getElementById('concTermsInput').focus(), 60);
+    }}
+}}
+
+function submitWebConcordance() {{
+    const terms = (document.getElementById('concTermsInput').value || '').trim();
+    const filter = (document.getElementById('concFilterInput').value || '').trim();
+    const liveOcr = document.getElementById('concLiveOcrCb').checked ? '1' : '0';
+    const statusEl = document.getElementById('concStatusMsg');
+    const btn = document.getElementById('concRunBtn');
+    if (!terms) {{
+        statusEl.innerText = '⚠️ Please enter at least one concept or thinker.';
+        return;
+    }}
+    btn.disabled = true;
+    statusEl.innerText = '⏳ Searching across your library & compiling Knowledge Graph... Please wait...';
+    callLocalBridge('run_concordance', {{ terms: terms, filter: filter, live_ocr: liveOcr }}).then(res => {{
+        btn.disabled = false;
+        if (res.status === 'ok') {{
+            statusEl.innerText = `✅ Found ${{res.count}} citations! Opening Knowledge Graph Dossier...`;
+            setTimeout(() => document.getElementById('concordanceModal').classList.remove('open'), 900);
+        }} else {{
+            statusEl.innerText = '❌ ' + (res.message || 'Could not run concordance.');
+        }}
+    }}).catch(() => {{
+        btn.disabled = false;
+        statusEl.innerText = '⚠️ Keep Dr. Farooq Research Studio running in background to scan full PDF texts.';
+    }});
+}}
+
 window.onload = initLibrary;
 </script>
 </body>
@@ -2818,6 +2933,24 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(200, {"status": "deleted"})
             except Exception as e:
                 self.send_json(500, {"status": "error", "message": str(e)})
+        elif parsed.path == "/run_concordance":
+            raw_terms = params.get("terms", [""])[0]
+            folder_kw = params.get("filter", [""])[0]
+            live_ocr = params.get("live_ocr", ["0"])[0] == "1"
+            terms = [t.strip() for t in raw_terms.split(",") if t.strip()]
+            if not terms:
+                self.send_json(400, {"status": "error", "message": "Please enter at least one concept or term."})
+                return
+            try:
+                count, dossier_uri = execute_concordance_search(terms, folder_kw, allow_live_ocr=live_ocr)
+                if dossier_uri is None:
+                    self.send_json(404, {"status": "error", "message": "Database is empty."})
+                    return
+                webbrowser.open(dossier_uri)
+                self.send_json(200, {"status": "ok", "count": count, "url": dossier_uri})
+            except Exception as e:
+                self.send_json(500, {"status": "error", "message": str(e)})
+
         else:
             self.send_json(404, {"status": "error", "message": "Endpoint not found."})
 
@@ -2904,9 +3037,12 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                     crop_b64 = base64.b64encode(png_bytes).decode("utf-8")
                     extracted_txt = page.get_text("text", clip=clip).strip()
                     if len(extracted_txt) < 10 and TESSERACT_READY:
-                        img = Image.open(io.BytesIO(png_bytes)).convert("L")
+                        ensure_urdu_tessdata()
+                        raw_img = Image.open(io.BytesIO(png_bytes))
+                        clean_img = preprocess_pil_for_urdu_ocr(raw_img)
+                        lang_arg, cfg_arg = get_tesseract_ocr_args()
                         extracted_txt = pytesseract.image_to_string(
-                            img, lang="urd+eng", config="--psm 6"
+                            clean_img, lang=lang_arg, config=cfg_arg
                         ).strip()
                 self.send_json(200, {"status": "ok", "crop_img": crop_b64, "text": extracted_txt})
             except Exception as e:
@@ -2937,14 +3073,17 @@ def get_page_text_hybrid(doc, page_idx, full_path, ocr_cache, allow_live_ocr=Fal
         return unicode_txt, "unicode"
 
     cache_key = f"{full_path}::p{page_idx + 1}"
-    if cache_key in ocr_cache:
+    if cache_key in ocr_cache and ocr_cache[cache_key].strip():
         return ocr_cache[cache_key], "ocr_cached"
 
     if allow_live_ocr and TESSERACT_READY and page_idx < page_limit:
         try:
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(2.0, 2.0))
-            img = Image.open(io.BytesIO(pix.tobytes("png")))
-            ocr_txt = pytesseract.image_to_string(img, lang="urd+ara+eng").strip()
+            ensure_urdu_tessdata()
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(2.5, 2.5))
+            raw_img = Image.open(io.BytesIO(pix.tobytes("png")))
+            clean_img = preprocess_pil_for_urdu_ocr(raw_img)
+            lang_arg, cfg_arg = get_tesseract_ocr_args()
+            ocr_txt = pytesseract.image_to_string(clean_img, lang=lang_arg, config=cfg_arg).strip()
             if ocr_txt:
                 ocr_cache[cache_key] = ocr_txt
                 return ocr_txt, "ocr_live"
@@ -2967,6 +3106,113 @@ def extract_context_windows(text, term, window=180):
         if len(snippets) >= 3:
             break
     return snippets
+
+
+def execute_concordance_search(terms, folder_kw="", allow_live_ocr=False, log_cb=None):
+    db = load_database()
+    if not db:
+        return 0, None
+    ocr_cache = load_database(OCR_CACHE_FILE)
+    ocr_dirty = False
+    if log_cb:
+        log_cb(f"Mapping concepts: {', '.join(terms)} ...")
+    records = []
+    term_counts = {t: 0 for t in terms}
+    co_occ = {}
+    kw = (folder_kw or "").strip().lower()
+
+    for path, info in db.items():
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in {".pdf", ".docx", ".pptx", ".txt", ".md"} or not os.path.exists(path):
+            continue
+        if kw and kw not in path.lower() and kw not in info.get("title", "").lower():
+            continue
+        title = info.get("title", os.path.basename(path))
+        folder = info.get("folder", "Root")
+        _, _, full_dt = format_timestamp_parts(info.get("mtime"))
+        found_in_doc = set()
+
+        try:
+            file_uri = path_to_file_uri(path)
+            if ext == ".pdf":
+                with MUPDF_LOCK, pymupdf.open(path) as doc:
+                    for p_idx in range(len(doc)):
+                        p_txt, mode = get_page_text_hybrid(doc, p_idx, path, ocr_cache, allow_live_ocr, page_limit=15)
+                        if mode == "ocr_live":
+                            ocr_dirty = True
+                        if not p_txt:
+                            continue
+                        for t in terms:
+                            if re.search(re.escape(t), p_txt, re.IGNORECASE):
+                                snips = extract_context_windows(p_txt, t)
+                                if snips:
+                                    term_counts[t] += len(snips)
+                                    found_in_doc.add(t)
+                                    for sn in snips:
+                                        records.append({
+                                            "term": t, "title": title, "folder": folder, "date": full_dt,
+                                            "path": path, "url": f"{file_uri}#page={p_idx + 1}",
+                                            "page": p_idx + 1, "mode": mode, "snippet": sn,
+                                        })
+            elif ext == ".docx" and HAS_DOCX:
+                d = docx.Document(path)
+                txt = "\n".join(p.text for p in d.paragraphs)
+                for t in terms:
+                    snips = extract_context_windows(txt, t)
+                    if snips:
+                        term_counts[t] += len(snips)
+                        found_in_doc.add(t)
+                        for sn in snips:
+                            records.append({
+                                "term": t, "title": title, "folder": folder, "date": full_dt,
+                                "path": path, "url": file_uri,
+                                "page": "Word", "mode": "docx", "snippet": sn,
+                            })
+            elif ext == ".pptx" and HAS_PPTX:
+                prs = pptx.Presentation(path)
+                for s_idx, slide in enumerate(prs.slides, 1):
+                    s_txt = "\n".join(
+                        sh.text.strip() for sh in slide.shapes if hasattr(sh, "text") and sh.text.strip()
+                    )
+                    if not s_txt:
+                        continue
+                    for t in terms:
+                        snips = extract_context_windows(s_txt, t)
+                        if snips:
+                            term_counts[t] += len(snips)
+                            found_in_doc.add(t)
+                            for sn in snips:
+                                records.append({
+                                    "term": t, "title": title, "folder": folder, "date": full_dt,
+                                    "path": path, "url": file_uri,
+                                    "page": f"Slide {s_idx}", "mode": "pptx", "snippet": sn,
+                                })
+            elif ext in {".txt", ".md"}:
+                with open(path, "r", encoding="utf-8", errors="ignore") as tf:
+                    txt = tf.read()
+                for t in terms:
+                    snips = extract_context_windows(txt, t)
+                    if snips:
+                        term_counts[t] += len(snips)
+                        found_in_doc.add(t)
+                        for sn in snips:
+                            records.append({
+                                "term": t, "title": title, "folder": folder, "date": full_dt,
+                                "path": path, "url": file_uri,
+                                "page": ext.upper(), "mode": "text", "snippet": sn,
+                            })
+        except Exception:
+            continue
+
+        fl = sorted(list(found_in_doc))
+        for i in range(len(fl)):
+            for j in range(i + 1, len(fl)):
+                co_occ[(fl[i], fl[j])] = co_occ.get((fl[i], fl[j]), 0) + 1
+
+    if ocr_dirty:
+        save_database(ocr_cache, OCR_CACHE_FILE)
+    build_research_dossier_html(terms, term_counts, co_occ, records)
+    return len(records), path_to_file_uri(DOSSIER_OUTPUT)
 
 
 def build_research_dossier_html(terms, term_counts, co_occurrence, records):
@@ -3005,6 +3251,11 @@ def build_research_dossier_html(terms, term_counts, co_occurrence, records):
     <h1>🧠 Conceptual Concordance & Interactive Knowledge Graph</h1>
     <div class="gift">✨ A Loving Gift from <strong>Dr. Farooq Hussain Shah</strong> & <strong>Gemini</strong> to All Students & Scholars ✨</div>
     <div style="color:#8b949e; font-size:13.5px;">Total Citations Compiled: {len(records)}</div>
+    <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap; margin-top:12px;">
+        <button style="background:#00897b; color:#fff; border:none; padding:8px 16px; border-radius:20px; font-weight:bold; cursor:pointer;" onclick="window.print()">🖨️ Print / Save PDF</button>
+        <button style="background:#1565c0; color:#fff; border:none; padding:8px 16px; border-radius:20px; font-weight:bold; cursor:pointer;" onclick="copyDossierText()">📋 Copy All Citations</button>
+        <button style="background:#4527a0; color:#fff; border:none; padding:8px 16px; border-radius:20px; font-weight:bold; cursor:pointer;" onclick="downloadDossierWord()">📘 Download MS Word (.doc)</button>
+    </div>
 </div>
 <div class="layout">
     <div class="panel">
@@ -3070,6 +3321,26 @@ function renderCitations() {{
         const safeSnippet = esc(c.snippet).replace(new RegExp(escapeRegex(esc(c.term)), "gi"), m => `<mark>${{m}}</mark>`);
         return `<div class="card"><div class="card-meta"><span>📕 <strong>${{esc(c.title)}}</strong> | Page: ${{esc(c.page)}}</span><a class="open-link" href="${{esc(c.url)}}" target="_blank">Open Page ↗</a></div><div class="snippet">${{safeSnippet}}</div></div>`;
     }}).join("") || "<p style='color:#8b949e;'>No citations found.</p>";
+}}
+function getVisibleDossierCitations() {{
+    const termVal = document.getElementById("termSelect").value;
+    const q = document.getElementById("localFilter").value.toLowerCase().trim();
+    return CITATIONS.filter(c => ((termVal === "all") || (c.term === termVal)) && (!q || c.title.toLowerCase().includes(q) || c.snippet.toLowerCase().includes(q)));
+}}
+function copyDossierText() {{
+    const list = getVisibleDossierCitations();
+    const lines = list.map((c, idx) => `${{idx + 1}}. [${{c.term}}] ${{c.title}} (Page: ${{c.page}})\n"${{c.snippet}}"\n`);
+    navigator.clipboard.writeText(lines.join("\n")).then(() => alert(`Copied ${{list.length}} citations to clipboard!`));
+}}
+function downloadDossierWord() {{
+    const list = getVisibleDossierCitations();
+    const itemsHtml = list.map((c, idx) => `<p dir="auto"><strong>${{idx + 1}}. [${{esc(c.term)}}] ${{esc(c.title)}}</strong> (Page: ${{esc(c.page)}})<br>${{esc(c.snippet)}}</p><hr>`).join("");
+    const docHtml = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"></head><body><h2>Conceptual Concordance & Research Citations</h2>' + itemsHtml + '</body></html>';
+    const blob = new Blob(['\ufeff', docHtml], {{ type: 'application/msword;charset=utf-8' }});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'Concordance_Citations_Dr_Farooq.doc';
+    a.click();
 }}
 window.onload = initCitations;
 </script>
@@ -3638,143 +3909,153 @@ class ResearchStudioGUI:
 
         def _kg():
             try:
-                ocr_cache = load_database(OCR_CACHE_FILE)
-                self.log(f"Mapping concepts: {', '.join(terms)} ...")
-                records = []
-                term_counts = {t: 0 for t in terms}
-                co_occ = {}
-                kw = folder_kw.strip().lower()
-
-                for path, info in db.items():
-                    ext = os.path.splitext(path)[1].lower()
-                    if ext not in {".pdf", ".docx", ".pptx", ".txt", ".md"} or not os.path.exists(path):
-                        continue
-                    if kw and kw not in path.lower() and kw not in info.get("title", "").lower():
-                        continue
-                    title = info.get("title", os.path.basename(path))
-                    folder = info.get("folder", "Root")
-                    _, _, full_dt = format_timestamp_parts(info.get("mtime"))
-                    found_in_doc = set()
-
-                    try:
-                        file_uri = path_to_file_uri(path)
-                        if ext == ".pdf":
-                            with pymupdf.open(path) as doc:
-                                for p_idx in range(len(doc)):
-                                    p_txt, mode = get_page_text_hybrid(doc, p_idx, path, ocr_cache, False)
-                                    if not p_txt:
-                                        continue
-                                    for t in terms:
-                                        if re.search(re.escape(t), p_txt, re.IGNORECASE):
-                                            snips = extract_context_windows(p_txt, t)
-                                            if snips:
-                                                term_counts[t] += len(snips)
-                                                found_in_doc.add(t)
-                                                for sn in snips:
-                                                    records.append({
-                                                        "term": t, "title": title, "folder": folder, "date": full_dt,
-                                                        "path": path, "url": f"{file_uri}#page={p_idx + 1}",
-                                                        "page": p_idx + 1, "mode": mode, "snippet": sn,
-                                                    })
-                        elif ext == ".docx" and HAS_DOCX:
-                            d = docx.Document(path)
-                            txt = "\n".join(p.text for p in d.paragraphs)
-                            for t in terms:
-                                snips = extract_context_windows(txt, t)
-                                if snips:
-                                    term_counts[t] += len(snips)
-                                    found_in_doc.add(t)
-                                    for sn in snips:
-                                        records.append({
-                                            "term": t, "title": title, "folder": folder, "date": full_dt,
-                                            "path": path, "url": file_uri,
-                                            "page": "Word", "mode": "docx", "snippet": sn,
-                                        })
-                        elif ext == ".pptx" and HAS_PPTX:
-                            prs = pptx.Presentation(path)
-                            for s_idx, slide in enumerate(prs.slides, 1):
-                                s_txt = "\n".join(
-                                    sh.text.strip() for sh in slide.shapes if hasattr(sh, "text") and sh.text.strip()
-                                )
-                                if not s_txt:
-                                    continue
-                                for t in terms:
-                                    snips = extract_context_windows(s_txt, t)
-                                    if snips:
-                                        term_counts[t] += len(snips)
-                                        found_in_doc.add(t)
-                                        for sn in snips:
-                                            records.append({
-                                                "term": t, "title": title, "folder": folder, "date": full_dt,
-                                                "path": path, "url": file_uri,
-                                                "page": f"Slide {s_idx}", "mode": "pptx", "snippet": sn,
-                                            })
-                        elif ext in {".txt", ".md"}:
-                            with open(path, "r", encoding="utf-8", errors="ignore") as tf:
-                                txt = tf.read()
-                            for t in terms:
-                                snips = extract_context_windows(txt, t)
-                                if snips:
-                                    term_counts[t] += len(snips)
-                                    found_in_doc.add(t)
-                                    for sn in snips:
-                                        records.append({
-                                            "term": t, "title": title, "folder": folder, "date": full_dt,
-                                            "path": path, "url": file_uri,
-                                            "page": ext.upper(), "mode": "text", "snippet": sn,
-                                        })
-                    except Exception:
-                        continue
-
-                    fl = sorted(list(found_in_doc))
-                    for i in range(len(fl)):
-                        for j in range(i + 1, len(fl)):
-                            co_occ[(fl[i], fl[j])] = co_occ.get((fl[i], fl[j]), 0) + 1
-
-                build_research_dossier_html(terms, term_counts, co_occ, records)
-                self.log(f"Knowledge Graph compiled ({len(records)} citations). Opening Dossier...")
-                webbrowser.open(path_to_file_uri(DOSSIER_OUTPUT))
+                count, dossier_uri = execute_concordance_search(terms, folder_kw, allow_live_ocr=False, log_cb=self.log)
+                if dossier_uri:
+                    self.log(f"Knowledge Graph compiled ({count} citations). Opening Dossier...")
+                    webbrowser.open(dossier_uri)
             finally:
                 self.is_busy = False
 
         threading.Thread(target=_kg, daemon=True).start()
 
     def run_ocr_gui(self):
+        if self.is_busy:
+            messagebox.showinfo("Busy", "Another operation is currently in progress. Please wait.")
+            return
         if not TESSERACT_READY:
-            messagebox.showinfo("Tesseract Not Installed", "Tesseract OCR was not detected on this system. Install Tesseract-OCR with Urdu ('urd') pack to OCR scanned PDFs.")
+            messagebox.showinfo(
+                "Tesseract OCR Not Detected",
+                "Tesseract OCR engine was not found on this PC.\n\n"
+                "Install Tesseract-OCR (e.g., via UB-Mannheim Windows installer or 'winget install UB-Mannheim.TesseractOCR') "
+                "and restart the Studio. The Urdu language pack (urd.traineddata) will then be configured automatically!",
+            )
             return
-        db = load_database()
-        if not db:
-            return
-        kw = simpledialog.askstring("Offline Urdu OCR", "Filter PDF books by title/folder keyword (or leave blank for all):") or ""
-        self.is_busy = True
 
-        def _ocr():
+        dlg = tk.Toplevel(self.root)
+        dlg.title("🔍 Permanent Urdu & English Scanned PDF OCR Indexer")
+        dlg.geometry("500x330")
+        dlg.configure(bg="#151a22")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        tk.Label(
+            dlg,
+            text="🔍 Offline Urdu / Arabic / English OCR for Scanned PDFs",
+            font=(UI_FONT, 11, "bold"),
+            fg="#4db6ac",
+            bg="#151a22",
+        ).pack(pady=(14, 4), padx=16, anchor="w")
+
+        tk.Label(
+            dlg,
+            text="Auto-configures Urdu Nastaliq language data (urd.traineddata), enhances page contrast,\nand saves extracted text permanently for search, Reader extraction & Knowledge Graph.",
+            font=(UI_FONT, 9),
+            fg="#b0bec5",
+            bg="#151a22",
+            justify="left",
+        ).pack(pady=(0, 10), padx=16, anchor="w")
+
+        mode_var = tk.StringVar(value="single")
+        tk.Radiobutton(
+            dlg, text="📕 Choose a Specific Scanned PDF File...", variable=mode_var, value="single",
+            bg="#151a22", fg="#fff", selectcolor="#0c0f14", activebackground="#151a22", font=(UI_FONT, 9, "bold")
+        ).pack(anchor="w", padx=20, pady=2)
+        tk.Radiobutton(
+            dlg, text="📚 Batch OCR All Scanned PDFs in Library (or filtered by keyword):", variable=mode_var, value="batch",
+            bg="#151a22", fg="#fff", selectcolor="#0c0f14", activebackground="#151a22", font=(UI_FONT, 9, "bold")
+        ).pack(anchor="w", padx=20, pady=2)
+
+        kw_entry = tk.Entry(dlg, bg="#0c0e12", fg="#fff", insertbackground="#fff", font=(UI_FONT, 10))
+        kw_entry.pack(fill="x", padx=38, pady=(2, 8))
+        kw_entry.insert(0, "")
+
+        page_row = tk.Frame(dlg, bg="#151a22")
+        page_row.pack(fill="x", padx=20, pady=4)
+        tk.Label(page_row, text="Pages per book (0 = ALL pages):", bg="#151a22", fg="#ffd54f", font=(UI_FONT, 9, "bold")).pack(side="left")
+        pages_entry = tk.Entry(page_row, width=8, bg="#0c0e12", fg="#fff", insertbackground="#fff", font=(UI_FONT, 10))
+        pages_entry.pack(side="left", padx=8)
+        pages_entry.insert(0, "0")
+
+        def _launch_ocr():
+            chosen_mode = mode_var.get()
+            kw_val = kw_entry.get().strip()
             try:
-                ocr_cache = load_database(OCR_CACHE_FILE)
-                books = [
+                max_p = max(0, int(pages_entry.get().strip() or "0"))
+            except ValueError:
+                max_p = 0
+            dlg.destroy()
+
+            target_books = []
+            db = load_database()
+            if chosen_mode == "single":
+                pdf_path = filedialog.askopenfilename(
+                    title="Select Scanned PDF Book for Urdu/English OCR",
+                    filetypes=[("PDF Books", "*.pdf")],
+                )
+                if not pdf_path:
+                    return
+                title_guess = db.get(pdf_path, {}).get("title", Path(pdf_path).stem)
+                target_books = [(pdf_path, {"title": title_guess})]
+            else:
+                if not db:
+                    messagebox.showwarning("No Database", "Please scan your books first!")
+                    return
+                target_books = [
                     (p, info) for p, info in db.items()
                     if p.lower().endswith(".pdf") and os.path.exists(p)
-                    and (not kw.strip() or kw.strip().lower() in info.get("title", "").lower())
-                ][:10]
-                self.log(f"Running Urdu OCR on first 10 pages of {len(books)} books...")
-                extracted = 0
-                for idx, (p, info) in enumerate(books, 1):
-                    self.log(f"[{idx}/{len(books)}] OCR: {info.get('title')}")
-                    try:
-                        with pymupdf.open(p) as doc:
-                            for pi in range(min(len(doc), 10)):
-                                _, mode = get_page_text_hybrid(doc, pi, p, ocr_cache, True, 10)
-                                if mode == "ocr_live":
-                                    extracted += 1
-                        save_database(ocr_cache, OCR_CACHE_FILE)
-                    except Exception:
-                        pass
-                self.log(f"OCR Finished! Extracted {extracted} new pages.")
-            finally:
-                self.is_busy = False
+                    and (not kw_val or kw_val.lower() in info.get("title", "").lower() or kw_val.lower() in p.lower())
+                ]
 
-        threading.Thread(target=_ocr, daemon=True).start()
+            if not target_books:
+                messagebox.showinfo("No Matching PDFs", "No matching PDF files were found.")
+                return
+
+            self.is_busy = True
+
+            def _ocr_worker():
+                try:
+                    self.log("Checking Urdu language pack (urd.traineddata)...")
+                    has_urd = ensure_urdu_tessdata()
+                    lang_arg, _ = get_tesseract_ocr_args()
+                    self.log(f"OCR Engine Ready (Languages: {lang_arg} | Local Urdu Pack: {'Yes' if has_urd else 'System'})")
+
+                    ocr_cache = load_database(OCR_CACHE_FILE)
+                    db_updated = False
+                    extracted_pages = 0
+
+                    for b_idx, (p, info) in enumerate(target_books, 1):
+                        b_title = info.get("title", Path(p).stem)
+                        try:
+                            with MUPDF_LOCK, pymupdf.open(p) as doc:
+                                total_p = len(doc)
+                                limit_p = total_p if max_p == 0 else min(total_p, max_p)
+                                self.log(f"[{b_idx}/{len(target_books)}] OCR: {b_title} ({limit_p}/{total_p} pages)...")
+                                book_snips = []
+                                for pi in range(limit_p):
+                                    txt, mode = get_page_text_hybrid(doc, pi, p, ocr_cache, allow_live_ocr=True, page_limit=limit_p)
+                                    if mode == "ocr_live":
+                                        extracted_pages += 1
+                                    if txt and len(book_snips) < 3:
+                                        book_snips.append(f"--- Page {pi + 1} ---\n" + txt[:1100])
+                                if p in db and book_snips and len(db[p].get("snippet", "")) < 40:
+                                    db[p]["snippet"] = "\n\n".join(book_snips)[:3200]
+                                    db_updated = True
+                            save_database(ocr_cache, OCR_CACHE_FILE)
+                        except Exception as book_err:
+                            self.log(f"Skipped {b_title}: {book_err}")
+
+                    if db_updated:
+                        save_database(db)
+                    self.log(f"Urdu/English OCR Complete! Newly extracted pages: {extracted_pages:,} (Saved permanently in ocr_text_cache.json).")
+                finally:
+                    self.is_busy = False
+
+            threading.Thread(target=_ocr_worker, daemon=True).start()
+
+        btn_row = tk.Frame(dlg, bg="#151a22")
+        btn_row.pack(fill="x", padx=16, pady=(12, 10))
+        tk.Button(btn_row, text="Cancel", bg="#37474f", fg="#fff", relief="flat", padx=14, pady=6, command=dlg.destroy).pack(side="right", padx=4)
+        tk.Button(btn_row, text="🚀 Start Permanent OCR", bg="#00897b", fg="#fff", font=(UI_FONT, 10, "bold"), relief="flat", padx=16, pady=6, command=_launch_ocr).pack(side="right", padx=4)
 
 
 _CRASH_LOG_FH = None
