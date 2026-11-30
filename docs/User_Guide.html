@@ -511,28 +511,28 @@
         <div class="card lang-en">
             <h3>3 Simple Steps to Begin</h3>
             <ol style="padding-left:20px; margin:0;">
-                <li><strong>Keep a Dedicated Folder:</strong> Place the app inside one permanent folder (e.g., <code>D:\My_Research_Studio</code>) so your database, OCR cache, and HTML studio stay together.</li>
+                <li><strong>Portable or Standard Data Storage:</strong> By default, your data is saved safely in your OS user-data folder (<code>%LOCALAPPDATA%\DrFarooqResearchStudio</code> on Windows). To run in <strong>Portable Mode</strong>, simply place an existing <code>library_database.json</code> next to the executable, or click <strong>📂 Load / Import Existing Database (.json)...</strong> anytime.</li>
                 <li><strong>Launch Your Preferred Way:</strong>
                     <ul>
-                        <li><strong>EXE App:</strong> Double-click <code>Doctor_Farooq_Research_Studio.exe</code> (if Windows SmartScreen appears, click <em>More info &rarr; Run anyway</em>).</li>
-                        <li><strong>Open-Source Python (Zero AV Warnings):</strong> Double-click <code>Start_Research_Studio.bat</code> or run <code>Doctor_PC_Master_Archive.py</code> directly.</li>
+                        <li><strong>Standalone App:</strong> Run <code>DrFarooq-Research-Studio-Windows-x64.exe</code> (if SmartScreen appears, click <em>More info &rarr; Run anyway</em>), macOS <code>.app</code>, or Linux <code>.bin</code>.</li>
+                        <li><strong>From Source (Python):</strong> Run <code>python run.py</code> directly from the repository folder.</li>
                     </ul>
                 </li>
-                <li><strong>Scan &amp; Enjoy:</strong> Pick any scan button on the dashboard. After any code update, click <strong>🔄 Rebuild Studio HTML from Database</strong> once to refresh the browser interface.</li>
+                <li><strong>Selective Scan &amp; Enjoy:</strong> Tick only the file categories you want (e.g., <code>📕 PDF</code>) and click <strong>✅ Scan ONLY Checked Categories</strong>. After any app update, click <strong>🔄 Rebuild Studio HTML from Database</strong> once to refresh the browser UI.</li>
             </ol>
         </div>
 
         <div class="card urdu-block lang-ur">
             <h3>شروع کرنے کے ۳ آسان مراحل</h3>
             <ol style="padding-right:22px; margin:0;">
-                <li><strong>مستقل فولڈر بنائیں:</strong> سافٹ ویئر کو کسی محفوظ ڈرائیو (مثلاً <code>D:\My_Studio</code>) میں رکھیں تاکہ ڈیٹا بیس اور اسٹوڈیو فائلیں ایک جگہ محفوظ رہیں۔</li>
-                <li><strong>چلانے کے دو محفوظ طریقے:</strong>
+                <li><strong>پورٹیبل یا معیاری ڈیٹا اسٹوریج:</strong> سافٹ ویئر خودکار طور پر ونڈوز کے <code>AppData\Local\DrFarooqResearchStudio</code> فولڈر میں ڈیٹا محفوظ کرتا ہے۔ اگر آپ <strong>پورٹیبل موڈ</strong> میں چلانا چاہیں تو پرانی <code>library_database.json</code> فائل کو <code>.exe</code> کے ساتھ والے فولڈر میں رکھیں، یا ایپ کے اندر <strong>📂 Load / Import Existing Database (.json)...</strong> بٹن سے منتخب کر لیں۔</li>
+                <li><strong>چلانے کے دو آسان طریقے:</strong>
                     <ul>
-                        <li><strong>EXE ایپ:</strong> <code>Doctor_Farooq_Research_Studio.exe</code> پر ڈبل کلک کریں (اگر ونڈوز پیغام دے تو <em>More info &rarr; Run anyway</em> دبائیں)۔</li>
-                        <li><strong>اوپن سورس محفوظ طریقہ:</strong> براہِ راست <code>Start_Research_Studio.bat</code> یا <code>Doctor_PC_Master_Archive.py</code> چلائیں—اس پر کوئی اینٹی وائرس اعتراض نہیں کرتا۔</li>
+                        <li><strong>اسٹینڈ الون ایپ:</strong> <code>DrFarooq-Research-Studio-Windows-x64.exe</code> پر ڈبل کلک کریں (اگر ونڈوز پیغام دے تو <em>More info &rarr; Run anyway</em> دبائیں)۔</li>
+                        <li><strong>پائتھن سورس سے:</strong> ریپازیٹری فولڈر میں کمانڈ پرامپٹ کھول کر <code>python run.py</code> چلائیں۔</li>
                     </ul>
                 </li>
-                <li><strong>اسکین اور مطالعہ:</strong> ڈیش بورڈ سے اپنی مرضی کا بٹن دبائیں۔ کوڈ اپ ڈیٹ کرنے کے بعد ایک بار <strong>🔄 Rebuild Studio HTML</strong> ضرور دبائیں۔</li>
+                <li><strong>منتخب اسکین اور مطالعہ:</strong> بائیں کالم میں اپنی مرضی کی فائل اقسام (مثلاً صرف <code>📕 PDF</code>) پر ٹِک لگا کر اسکین کریں۔ کسی بھی نئی اپ ڈیٹ کے بعد ایک بار <strong>🔄 Rebuild Studio HTML</strong> ضرور دبائیں۔</li>
             </ol>
         </div>
     </div>
@@ -557,11 +557,11 @@
         </div>
         <div class="shortcut-grid">
             <div class="shortcut-pill"><strong>📖 2-Page / Single Toggle</strong>Open as a real 2-page spread (LTR English or RTL Urdu) or switch to 1-page mode anytime.</div>
+            <div class="shortcut-pill"><strong>🔍 Smooth Zoom (50%–300%) &amp; Pan</strong>Use <code>+ / −</code> buttons, <code>Ctrl + Mouse Wheel</code>, or <strong>Double-Click</strong> to zoom in/out, then drag the page to pan smoothly.</div>
+            <div class="shortcut-pill"><strong>⚡ Works Even After Reboot</strong>Enable <em>Auto-Start Background Reader Bridge</em> or read directly via the built-in <strong>Standalone Browser PDF Fallback</strong> without opening the app.</div>
             <div class="shortcut-pill"><strong>👆 Corner Peel &amp; Drag</strong>Hover the bottom page corners to peek, click the corner, drag horizontally, or use <code>←</code> / <code>→</code> keys.</div>
-            <div class="shortcut-pill"><strong>🔊 Paper-Flip Sound</strong>Optional offline paper-rustle sound effect with a 1-click mute toggle in the toolbar.</div>
-            <div class="shortcut-pill"><strong>🎨 Eye-Comfort Themes</strong>Switch between <em>Paper</em>, warm <em>Sepia</em>, and <em>Night</em> reading modes plus Zoom (+/-).</div>
-            <div class="shortcut-pill"><strong>✂️ Photoshop Area Crop</strong>Click <em>Select Area</em>, drag over any scanned paragraph or diagram, and extract text (OCR) or download PNG.</div>
-            <div class="shortcut-pill"><strong>📑 Cite &amp; Auto-Resume</strong>One-click formatted Urdu/English citations, bookmarks, and automatic Resume Book button.</div>
+            <div class="shortcut-pill"><strong>🎨 Eye-Comfort Themes &amp; Sound</strong>Switch between <em>Paper</em>, warm <em>Sepia</em>, and <em>Night</em> themes, plus toggle the offline paper-flip sound effect.</div>
+            <div class="shortcut-pill"><strong>✂️ Area Crop, Cite &amp; Auto-Resume</strong>Drag over any scanned paragraph to extract text (OCR) or download PNG, copy formatted citations, and auto-resume where you left off.</div>
         </div>
     </div>
 
@@ -578,8 +578,8 @@
         </div>
         <div class="feat-box blue">
             <div class="feat-icon">📚</div>
-            <h4>Auto-Bibliography Generator</h4>
-            <p>Select or filter any set of books and generate a print-ready alphabetical bibliography separating <strong>Urdu (الف–ی)</strong> and <strong>English (A–Z)</strong> sources.</p>
+            <h4>Auto-Bibliography (PDF, Copy &amp; Word)</h4>
+            <p>Generate print-ready alphabetical bibliographies separating <strong>Urdu (الف–ی)</strong> and <strong>English (A–Z)</strong>, with 1-click <strong>Copy All</strong> and <strong>Download MS Word (.doc)</strong>.</p>
         </div>
         <div class="feat-box gold">
             <div class="feat-icon">🧠</div>
@@ -609,29 +609,19 @@
             </thead>
             <tbody>
                 <tr>
+                    <td><strong>☑️ Custom Category Checkboxes</strong></td>
+                    <td class="lang-en">Tick any combination of file types (<code>PDF</code>, <code>E-Books</code>, <code>Word</code>, <code>PPT</code>, <code>Excel</code>, <code>Text</code>, <code>Audio</code>, <code>Video</code>, <code>Images</code>, <code>ZIP</code>) to scan only what you need.</td>
+                    <td class="ur-cell lang-ur">اپنی مرضی کی فائل اقسام (مثلاً صرف PDF) پر ٹِک لگا کر تیزی سے اسکیننگ کریں</td>
+                </tr>
+                <tr>
+                    <td><strong>✅ Scan ONLY Checked Categories</strong></td>
+                    <td class="lang-en">Scans all connected drives (or a specific folder) strictly for the file categories checked above.</td>
+                    <td class="ur-cell lang-ur">صرف اوپر منتخب کردہ چیک باکسز والی فائلیں تلاش کر کے ڈیٹا بیس میں شامل کرتا ہے</td>
+                </tr>
+                <tr>
                     <td><strong>🌐 Scan ALL Connected Drives</strong></td>
                     <td class="lang-en">Indexes all supported books, slides, media &amp; archives across connected drives and merges into your database.</td>
                     <td class="ur-cell lang-ur">تمام ڈرائیوز کو اسکین کر کے موجودہ ڈیٹا بیس میں نئی فائلیں شامل کرتا ہے</td>
-                </tr>
-                <tr>
-                    <td><strong>📕 Scan ONLY PDF &amp; E-Books</strong></td>
-                    <td class="lang-en">Fast book-only indexing (<code>.pdf</code>, <code>.epub</code>, <code>.djvu</code>, <code>.mobi</code>) without multimedia load.</td>
-                    <td class="ur-cell lang-ur">بغیر کسی اضافی لوڈ کے صرف پی ڈی ایف اور ای بکس کا کتب خانہ بناتا ہے</td>
-                </tr>
-                <tr>
-                    <td><strong>📽️ Scan Presentations &amp; Word</strong></td>
-                    <td class="lang-en">Indexes <code>.pptx</code>, <code>.ppt</code>, <code>.docx</code>, <code>.xlsx</code>, <code>.tex</code> &amp; text notes.</td>
-                    <td class="ur-cell lang-ur">پاورپوائنٹ سلائیڈز، ورڈ مقالات، ایکسل اور ٹیکسٹ نوٹس اکٹھا کرتا ہے</td>
-                </tr>
-                <tr>
-                    <td><strong>🎬 Videos / 🎧 Audio &amp; Images</strong></td>
-                    <td class="lang-en">Dedicated indexing for video lectures, podcasts, audio recordings, and images.</td>
-                    <td class="ur-cell lang-ur">صرف ویڈیوز، آڈیو لیکچرز یا تصاویر کی الگ لائبریری تیار کرتا ہے</td>
-                </tr>
-                <tr>
-                    <td><strong>📁 Scan Specific Folder / USB</strong></td>
-                    <td class="lang-en">Pick a single folder or newly connected USB drive to merge cleanly into your archive.</td>
-                    <td class="ur-cell lang-ur">کسی ایک مخصوص فولڈر یا نئی یو ایس بی ڈرائیو کو لائبریری میں ضم کرتا ہے</td>
                 </tr>
                 <tr>
                     <td><strong>🚀 Open Visual Library Studio</strong></td>
@@ -642,6 +632,16 @@
                     <td><strong>🔄 Rebuild Studio HTML</strong></td>
                     <td class="lang-en">Regenerates the browser UI from your existing database—run this once after any app update.</td>
                     <td class="ur-cell lang-ur">موجودہ ڈیٹا بیس سے نیا اور اپ ڈیٹ شدہ ویب انٹرفیس دوبارہ تیار کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>📂 Load / Import Existing Database</strong></td>
+                    <td class="lang-en">Select any existing <code>library_database.json</code> from another folder or USB drive to load your entire library in 0 seconds.</td>
+                    <td class="ur-cell lang-ur">کسی بھی فولڈر یا یو ایس بی میں محفوظ پرانا ڈیٹا بیس ایک کلک پر فوری لوڈ کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>⚡ Enable Auto-Start Reader Bridge</strong></td>
+                    <td class="lang-en">Registers a silent background bridge (<code>--bridge-only</code>) at Windows login so the 3D Book Reader works immediately after PC restart.</td>
+                    <td class="ur-cell lang-ur">کمپیوٹر ری سٹارٹ ہونے پر بیک گراؤنڈ برج خودکار چالو رکھتا ہے تاکہ بک ریڈر ہمیشہ چلے</td>
                 </tr>
                 <tr>
                     <td><strong>🧠 Conceptual Concordance</strong></td>
@@ -699,9 +699,15 @@
         <span class="ur-sub lang-ur">عام سوالات اور فوری رہنمائی</span>
     </div>
     <details class="faq-item">
-        <summary>Why does the Book Reader say "Studio App Not Running" or "Forbidden"?</summary>
+        <summary>Can I read books after restarting my PC without opening the desktop app?</summary>
         <div class="faq-body">
-            Keep the Studio GUI window open in the background while reading PDFs in your browser. If you recently updated <code>Doctor_PC_Master_Archive.py</code>, click <strong>🔄 Rebuild Studio HTML from Database</strong> once so the HTML file syncs with your new local security token.
+            Yes! You have two ways: (1) Click <strong>⚡ Enable Auto-Start Background Reader Bridge</strong> once in the app so the 3D Flip-Book server starts silently on Windows boot, or (2) even if the background app is closed, opening any PDF in the Book Reader automatically switches to <strong>Standalone Browser PDF Mode</strong> so you can read immediately.
+        </div>
+    </details>
+    <details class="faq-item">
+        <summary>How do I zoom, sort logically, or reset search filters in the library?</summary>
+        <div class="faq-body">
+            In the Book Reader, zoom from <strong>50% to 300%</strong> using <code>+ / −</code>, <code>Ctrl + Mouse Wheel</code>, or <strong>Double-Click</strong>, and drag to pan. In the main library, the <strong>Sort</strong> dropdown ignores leading brackets/numbers for clean Urdu/English alphabetical order, and <strong>🔄 Reset Filters</strong> clears all search boxes, dropdowns, and selections back to Page 1.
         </div>
     </details>
     <details class="faq-item">

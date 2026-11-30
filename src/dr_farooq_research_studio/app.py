@@ -13,6 +13,7 @@ import queue
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -772,6 +773,12 @@ def generate_html_interface(db):
         background-image: radial-gradient(rgba(120, 90, 50, 0.04) 1px, transparent 0);
         background-size: 18px 18px;
     }}
+    .book-half.pdf-mode.zoomed-mode {{
+        display: block; text-align: center; cursor: grab;
+    }}
+    .book-half.pdf-mode.zoomed-mode:active {{
+        cursor: grabbing;
+    }}
     .book-half.left-half {{
         border-radius: 4px 0 0 4px;
         box-shadow: inset -28px 0 36px -14px rgba(55, 36, 16, 0.28), inset 10px 0 18px rgba(120, 90, 50, 0.08);
@@ -985,13 +992,16 @@ def generate_html_interface(db):
         </select>
 
         <select id="sortFilter" onchange="resetAndFilter(1)">
-            <option value="title_asc">Sort: Name (A → Z)</option>
-            <option value="title_desc">Sort: Name (Z → A)</option>
-            <option value="date_desc">Sort: Date (Newest)</option>
-            <option value="date_asc">Sort: Date (Oldest)</option>
-            <option value="size_desc">Sort: Size (Largest)</option>
-            <option value="size_asc">Sort: Size (Smallest)</option>
+            <option value="title_asc">Sort: Title (A → Z / ا → ی)</option>
+            <option value="title_desc">Sort: Title (Z → A / ی → ا)</option>
+            <option value="folder_asc">Sort: Folder → Title (A → Z)</option>
+            <option value="type_asc">Sort: Category → Title</option>
+            <option value="date_desc">Sort: Date (Newest First)</option>
+            <option value="date_asc">Sort: Date (Oldest First)</option>
+            <option value="size_desc">Sort: Size (Largest First)</option>
+            <option value="size_asc">Sort: Size (Smallest First)</option>
             <option value="pages_desc">Sort: Pages/Slides (Most)</option>
+            <option value="pages_asc">Sort: Pages/Slides (Least)</option>
         </select>
 
         <select id="driveFilter" onchange="resetAndFilter(1)">
@@ -1012,7 +1022,7 @@ def generate_html_interface(db):
         <button id="btnMultiToggle" onclick="toggleMultiSelectMode()">☑️ Multi-Select</button>
         <button class="bib-btn" onclick="generateBibliography(false)">📚 Bibliography</button>
         <button id="resumeBookBtn" onclick="resumeLastBook()" style="background:#6a1b9a; color:#fff; font-weight:bold; display:none;" title="Continue reading your last opened book">📖 Resume Book</button>
-        <button onclick="resetAllFilters()" style="background:#37474f;" title="Clear all filters and return to Page 1">🔄 Reset</button>
+        <button id="btnResetFilters" type="button" onclick="resetAllFilters()" style="background:#455a64; color:#fff; font-weight:bold;" title="Clear search, all dropdown filters, and selection, then return to Page 1">🔄 Reset Filters</button>
     </div>
 </div>
 
@@ -1172,6 +1182,17 @@ let dragStartX = 0;
 let dragActive = false;
 let audioCtx = null;
 const FAST_COLLATOR = new Intl.Collator(['ur', 'en'], {{ numeric: true, sensitivity: 'base' }});
+function cleanSortKey(str) {{
+    return String(str || '')
+        .replace(/^[\s\-_\.\(\)\[\]\{{\}}"'«»؛،:0-9]+/, '')
+        .trim();
+}}
+function compareLogicalTitles(aTitle, bTitle) {{
+    const ca = cleanSortKey(aTitle) || String(aTitle || '');
+    const cb = cleanSortKey(bTitle) || String(bTitle || '');
+    const cmp = FAST_COLLATOR.compare(ca, cb);
+    return cmp !== 0 ? cmp : FAST_COLLATOR.compare(String(aTitle || ''), String(bTitle || ''));
+}}
 
 function escapeHtml(text) {{
     if (!text) return "";
@@ -1441,13 +1462,22 @@ function resetAndFilter(targetPage = 1) {{
     }});
 
     filteredBooks.sort((a, b) => {{
-        if (sortVal === 'title_asc') return FAST_COLLATOR.compare(a.t, b.t);
-        if (sortVal === 'title_desc') return FAST_COLLATOR.compare(b.t, a.t);
+        if (sortVal === 'title_asc') return compareLogicalTitles(a.t, b.t);
+        if (sortVal === 'title_desc') return compareLogicalTitles(b.t, a.t);
+        if (sortVal === 'folder_asc') {{
+            const fc = compareLogicalTitles(a.f, b.f);
+            return fc !== 0 ? fc : compareLogicalTitles(a.t, b.t);
+        }}
+        if (sortVal === 'type_asc') {{
+            const tc = FAST_COLLATOR.compare(a.tp || '', b.tp || '');
+            return tc !== 0 ? tc : compareLogicalTitles(a.t, b.t);
+        }}
         if (sortVal === 'date_desc') return (b.mt || 0) - (a.mt || 0);
         if (sortVal === 'date_asc') return (a.mt || 0) - (b.mt || 0);
         if (sortVal === 'size_desc') return (b.s || 0) - (a.s || 0);
         if (sortVal === 'size_asc') return (a.s || 0) - (b.s || 0);
         if (sortVal === 'pages_desc') return (b.pg || 0) - (a.pg || 0);
+        if (sortVal === 'pages_asc') return (a.pg || 0) - (b.pg || 0);
         return 0;
     }});
 
@@ -1826,11 +1856,13 @@ function buildPdfHalfHtml(res) {{
     if (res.status !== "ok") {{
         return `<div style="padding:24px; color:#b71c1c;">Error loading page: ${{escapeHtml(res.message || 'Unknown error')}}</div>`;
     }}
-    const imgMaxH = readerZoomPercent === 100 ? 'calc(100vh - 175px)' : 'none';
-    const imgWidth = readerZoomPercent === 100 ? 'auto' : (readerZoomPercent + '%');
+    const isFit = (readerZoomPercent === 100);
+    const imgStyle = isFit
+        ? 'max-width:100%; max-height:calc(100vh - 175px); width:auto; height:auto; border-radius:3px; box-shadow:0 3px 14px rgba(0,0,0,0.22); display:block; margin:0 auto;'
+        : `max-width:none; max-height:none; width:${{readerZoomPercent}}%; height:auto; border-radius:3px; box-shadow:0 3px 14px rgba(0,0,0,0.22); display:inline-block;`;
     return `
-        <div class="selection-stage ${{areaSelectMode ? 'select-active' : ''}}" data-page-num="${{res.page}}">
-            <img class="reader-pdf-img" draggable="false" src="data:image/jpeg;base64,${{res.img}}" style="max-width:100%; max-height:${{imgMaxH}}; width:${{imgWidth}}; height:auto; border-radius:3px; box-shadow:0 3px 14px rgba(0,0,0,0.22); display:block;">
+        <div class="selection-stage ${{areaSelectMode ? 'select-active' : ''}}" data-page-num="${{res.page}}" style="${{isFit ? '' : 'display:inline-block; min-width:100%; text-align:center;'}}">
+            <img class="reader-pdf-img" draggable="false" src="data:image/jpeg;base64,${{res.img}}" style="${{imgStyle}}">
             <div class="marquee-rect"></div>
         </div>
         <div class="page-folio-num">— ${{res.page}} / ${{res.total_pages}} —</div>`;
@@ -1996,8 +2028,11 @@ function renderCurrentSpread(flipVisualDir = '') {{
     const p1 = readerPageIndex + 1;
     const p2 = twoPage && (p1 + 1 <= total) ? (p1 + 1) : null;
 
+    const isZoomedPdf = isPdf && readerZoomPercent !== 100;
     leftEl.classList.toggle('pdf-mode', isPdf);
     rightEl.classList.toggle('pdf-mode', isPdf);
+    leftEl.classList.toggle('zoomed-mode', isZoomedPdf);
+    rightEl.classList.toggle('zoomed-mode', isZoomedPdf);
 
     if (isPdf) {{
         const promises = [fetchPdfPage(p1), p2 ? fetchPdfPage(p2) : Promise.resolve(null)];
@@ -2034,10 +2069,19 @@ function renderCurrentSpread(flipVisualDir = '') {{
                 applyFinal();
             }}
         }}).catch(() => {{
-            leftEl.innerHTML = `<div style="padding:30px; color:#b71c1c; direction:ltr; text-align:left;">
-                <strong>Studio App Not Running:</strong> Keep <code>Dr. Farooq Research Studio</code> open in the background to flip through full PDF pages live, or click <strong>↗ External</strong> above.
-            </div>`;
+            vp.classList.add('single-mode');
+            leftEl.classList.remove('zoomed-mode');
+            const pdfDirectUrl = safeUrl(readerCurrentBook.u) + `#page=${{p1}}&zoom=${{readerZoomPercent}}`;
+            leftEl.innerHTML = `
+                <div style="width:100%; height:100%; display:flex; flex-direction:column;">
+                    <div style="background:rgba(0,137,123,0.14); color:#00695c; padding:5px 12px; font-size:12.5px; border-radius:6px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; direction:ltr;">
+                        <span>📖 <strong>Standalone Browser PDF Mode</strong> (Background Studio Bridge is offline — full book loaded directly)</span>
+                        <a href="${{safeUrl(readerCurrentBook.u)}}" target="_blank" style="color:#1565c0; font-weight:bold;">Open Full Tab ↗</a>
+                    </div>
+                    <iframe src="${{pdfDirectUrl}}" style="width:100%; flex:1; border:none; border-radius:6px; background:#fff;"></iframe>
+                </div>`;
             rightEl.innerHTML = '';
+            updateReaderBadgeAndSession(p1, null, readerTotalPdfPages);
         }});
         return;
     }}
@@ -2180,7 +2224,12 @@ function toggleReaderDirection() {{
 }}
 
 function zoomReader(delta) {{
-    readerZoomPercent = Math.min(220, Math.max(60, readerZoomPercent + delta));
+    const next = readerZoomPercent + delta;
+    if ((readerZoomPercent < 100 && next > 100) || (readerZoomPercent > 100 && next < 100)) {{
+        readerZoomPercent = 100;
+    }} else {{
+        readerZoomPercent = Math.min(300, Math.max(50, next));
+    }}
     applyReaderZoom();
 }}
 
@@ -2336,13 +2385,52 @@ readerStageEl.addEventListener('touchend', e => {{
     }}
 }}, {{ passive: true }});
 
+let panTargetEl = null;
+let panStartX = 0, panStartY = 0, panScrollLeft = 0, panScrollTop = 0;
+
+readerStageEl.addEventListener('wheel', e => {{
+    if (!document.getElementById('bookReaderOverlay').classList.contains('open')) return;
+    if (e.ctrlKey || e.metaKey) {{
+        e.preventDefault();
+        zoomReader(e.deltaY < 0 ? 15 : -15);
+    }}
+}}, {{ passive: false }});
+
+readerStageEl.addEventListener('dblclick', e => {{
+    if (areaSelectMode || e.target.closest('button') || e.target.closest('input')) return;
+    readerZoomPercent = (readerZoomPercent === 100) ? 160 : 100;
+    applyReaderZoom();
+}});
+
 readerStageEl.addEventListener('mousedown', e => {{
-    if (areaSelectMode || e.button !== 0 || e.target.closest('button')) return;
+    if (areaSelectMode || e.button !== 0 || e.target.closest('button') || e.target.closest('input')) return;
+    if (readerZoomPercent !== 100) {{
+        const half = e.target.closest('.book-half');
+        if (half) {{
+            panTargetEl = half;
+            panStartX = e.clientX;
+            panStartY = e.clientY;
+            panScrollLeft = half.scrollLeft;
+            panScrollTop = half.scrollTop;
+            return;
+        }}
+    }}
     dragStartX = e.clientX;
     dragActive = true;
 }});
 
+readerStageEl.addEventListener('mousemove', e => {{
+    if (panTargetEl) {{
+        panTargetEl.scrollLeft = panScrollLeft - (e.clientX - panStartX);
+        panTargetEl.scrollTop = panScrollTop - (e.clientY - panStartY);
+    }}
+}});
+
 readerStageEl.addEventListener('mouseup', e => {{
+    if (panTargetEl) {{
+        panTargetEl = null;
+        return;
+    }}
     if (!dragActive || areaSelectMode) {{ dragActive = false; return; }}
     dragActive = false;
     const diff = e.clientX - dragStartX;
@@ -2391,8 +2479,11 @@ function generateBibliography(onlySelected) {{
 <style>
     body {{ font-family: 'Georgia', 'Jameel Noori Nastaleeq', serif; background: #fff; color: #111; max-width: 900px; margin: 30px auto; padding: 25px; line-height: 1.9; }}
     .banner {{ text-align: center; border-bottom: 2px solid #222; padding-bottom: 14px; margin-bottom: 25px; }}
-    .print-btn {{ background: #00897b; color: #fff; border: none; padding: 10px 20px; border-radius: 6px; font-size: 15px; cursor: pointer; margin-bottom: 20px; }}
-    @media print {{ .print-btn {{ display: none; }} }}
+    .toolbar-bib {{ display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }}
+    .print-btn {{ background: #00897b; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14.5px; cursor: pointer; font-weight: bold; }}
+    .copy-btn {{ background: #1565c0; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14.5px; cursor: pointer; font-weight: bold; }}
+    .word-btn {{ background: #4527a0; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14.5px; cursor: pointer; font-weight: bold; }}
+    @media print {{ .toolbar-bib {{ display: none; }} }}
     .urdu-sec {{ direction: rtl; text-align: right; font-family: 'Jameel Noori Nastaleeq', Tahoma, serif; font-size: 20px; margin-bottom: 35px; }}
     .eng-sec {{ direction: ltr; text-align: left; font-size: 15.5px; }}
     h2 {{ color: #00695c; border-bottom: 1px solid #ccc; padding-bottom: 5px; }}
@@ -2400,14 +2491,40 @@ function generateBibliography(onlySelected) {{
 </style>
 </head>
 <body>
-    <button class="print-btn" onclick="window.print()">🖨️ Print / Save as PDF</button>
-    <div class="banner">
-        <h1>📚 جامع کتابیات (Alphabetical Research Bibliography)</h1>
-        <p>Total Entries: <strong>${{pool.length}}</strong> (Urdu: ${{urduBooks.length}} | English/Other: ${{englishBooks.length}})<br>
-        Generated by <strong>Dr. Farooq Hussain Shah & Gemini Research Studio</strong></p>
+    <div class="toolbar-bib">
+        <button class="print-btn" onclick="window.print()">🖨️ Print / Save as PDF</button>
+        <button class="copy-btn" id="copyBibBtn" onclick="copyAllBibliography()">📋 Copy All Bibliography (For Word / Text)</button>
+        <button class="word-btn" onclick="downloadWordBibliography()">📘 Download MS Word (.doc)</button>
     </div>
-    ${{urduBooks.length > 0 ? `<div class="urdu-sec"><h2>اردو کتب و مصادر (الف بائی ترتیب)</h2><ol>${{urduRows}}</ol></div>` : ''}}
-    ${{englishBooks.length > 0 ? `<div class="eng-sec"><h2>English & International Sources (Alphabetical A–Z)</h2><ol>${{engRows}}</ol></div>` : ''}}
+    <div id="bibContentArea">
+        <div class="banner">
+            <h1>📚 جامع کتابیات (Alphabetical Research Bibliography)</h1>
+            <p>Total Entries: <strong>${{pool.length}}</strong> (Urdu: ${{urduBooks.length}} | English/Other: ${{englishBooks.length}})<br>
+            Generated by <strong>Dr. Farooq Hussain Shah &amp; Gemini Research Studio</strong></p>
+        </div>
+        ${{urduBooks.length > 0 ? `<div class="urdu-sec"><h2>اردو کتب و مصادر (الف بائی ترتیب)</h2><ol>${{urduRows}}</ol></div>` : ''}}
+        ${{englishBooks.length > 0 ? `<div class="eng-sec"><h2>English &amp; International Sources (Alphabetical A–Z)</h2><ol>${{engRows}}</ol></div>` : ''}}
+    </div>
+    <script>
+    function copyAllBibliography() {{
+        const area = document.getElementById('bibContentArea');
+        const txt = area ? area.innerText.trim() : document.body.innerText.trim();
+        navigator.clipboard.writeText(txt).then(() => {{
+            const btn = document.getElementById('copyBibBtn');
+            if (btn) {{ btn.innerText = '✅ Copied to Clipboard!'; setTimeout(() => btn.innerText = '📋 Copy All Bibliography (For Word / Text)', 2500); }}
+            alert('Complete bibliography copied to clipboard! Paste directly into MS Word or any text editor.');
+        }});
+    }}
+    function downloadWordBibliography() {{
+        const area = document.getElementById('bibContentArea');
+        const docHtml = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"></head><body>' + area.innerHTML + '</body></html>';
+        const blob = new Blob(['\ufeff', docHtml], {{ type: 'application/msword;charset=utf-8' }});
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'Academic_Bibliography_Dr_Farooq.doc';
+        a.click();
+    }}
+    <\/script>
 </body>
 </html>`;
 
@@ -2543,19 +2660,29 @@ function restoreLibrarySession() {{
 }}
 
 function resetAllFilters() {{
-    localStorage.removeItem("drfarooq_filter_state");
-    document.getElementById('search').value = '';
-    document.getElementById('typeFilter').value = 'all';
+    try {{ localStorage.removeItem("drfarooq_filter_state"); }} catch (e) {{}}
+    clearTimeout(searchDebounceTimer);
+    const sEl = document.getElementById('search');
+    if (sEl) sEl.value = '';
+    const tEl = document.getElementById('typeFilter');
+    if (tEl) tEl.value = 'all';
     populateExtensionFilter('all');
-    document.getElementById('extFilter').value = 'all';
-    document.getElementById('sortFilter').value = 'title_asc';
-    document.getElementById('driveFilter').value = 'all';
-    document.getElementById('yearFilter').value = 'all';
-    document.getElementById('folderFilter').value = 'all';
+    ['extFilter', 'driveFilter', 'yearFilter', 'folderFilter'].forEach(id => {{
+        const el = document.getElementById(id);
+        if (el) el.value = 'all';
+    }});
+    const sortEl = document.getElementById('sortFilter');
+    if (sortEl) sortEl.value = 'title_asc';
     currentMode = 'all';
+    multiSelectMode = false;
+    const mBtn = document.getElementById('btnMultiToggle');
+    if (mBtn) {{ mBtn.classList.remove('multi-active'); mBtn.innerText = '☑️ Multi-Select'; }}
+    clearSelection();
     document.querySelectorAll('#btnAll, #btnUnique, #btnDup').forEach(b => b.classList.remove('active'));
-    document.getElementById('btnAll').classList.add('active');
+    const allBtn = document.getElementById('btnAll');
+    if (allBtn) allBtn.classList.add('active');
     resetAndFilter(1);
+    window.scrollTo({{ top: 0, behavior: 'smooth' }});
 }}
 window.onload = initLibrary;
 </script>
@@ -3054,13 +3181,54 @@ class ResearchStudioGUI:
         )
         right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
+        # Custom Selective Category Checkboxes (e.g. ONLY PDFs)
+        cb_frame = tk.Frame(left_col, bg="#13171f")
+        cb_frame.pack(fill="x", pady=(0, 6))
+        self.cat_vars = {
+            "pdf": tk.BooleanVar(value=True),
+            "ebook": tk.BooleanVar(value=False),
+            "word": tk.BooleanVar(value=False),
+            "presentation": tk.BooleanVar(value=False),
+            "spreadsheet": tk.BooleanVar(value=False),
+            "text": tk.BooleanVar(value=False),
+            "audio": tk.BooleanVar(value=False),
+            "video": tk.BooleanVar(value=False),
+            "image": tk.BooleanVar(value=False),
+            "archive": tk.BooleanVar(value=False),
+        }
+        cb_specs = [
+            ("📕 PDF", "pdf"),
+            ("📚 E-Books", "ebook"),
+            ("📘 Word", "word"),
+            ("📽️ PPT", "presentation"),
+            ("📊 Excel", "spreadsheet"),
+            ("📝 Text", "text"),
+            ("🎧 Audio", "audio"),
+            ("🎬 Video", "video"),
+            ("🖼️ Images", "image"),
+            ("📦 ZIP", "archive"),
+        ]
+        for idx_cb, (lbl_txt, key_cat) in enumerate(cb_specs):
+            chk = tk.Checkbutton(
+                cb_frame,
+                text=lbl_txt,
+                variable=self.cat_vars[key_cat],
+                bg="#13171f",
+                fg="#e4e6eb",
+                selectcolor="#0c0f14",
+                activebackground="#13171f",
+                activeforeground="#80cbc4",
+                font=(UI_FONT, 8, "bold"),
+            )
+            chk.grid(row=idx_cb // 5, column=idx_cb % 5, sticky="w", padx=2, pady=1)
+
         scan_buttons = [
+            ("✅ Scan ONLY Checked Categories Above (All Drives)", "#00695c", self.scan_checked_categories),
+            ("📁 Scan ONLY Checked Categories in Specific Folder...", "#2e7d32", self.scan_checked_in_folder),
             ("🌐 Scan ALL Connected Drives (Complete Archive)", "#00796b", lambda: self.start_scan(get_all_drives(), SUPPORTED_EXTS)),
-            ("📕 Scan ONLY PDF & E-Books (.pdf, .epub, .djvu)", "#1565c0", lambda: self.start_scan(get_all_drives(), {k: v for k, v in SUPPORTED_EXTS.items() if v in {"pdf", "ebook"}})),
+            ("📕 Scan ONLY PDF Books (.pdf)", "#1565c0", lambda: self.start_scan(get_all_drives(), {".pdf": "pdf"})),
             ("📽️ Scan ONLY Presentations & Word (.pptx, .docx, .txt)", "#d84315", lambda: self.start_scan(get_all_drives(), {k: v for k, v in SUPPORTED_EXTS.items() if v in {"presentation", "word", "spreadsheet", "text"}})),
-            ("🎬 Scan ONLY Videos (.mp4, .mov, .mkv, .avi, .webm)", "#283593", lambda: self.start_scan(get_all_drives(), {k: v for k, v in SUPPORTED_EXTS.items() if v == "video"})),
-            ("🎧 Scan ONLY Audio & Images (.mp3, .wav, .jpg, .png)", "#6a1b9a", lambda: self.start_scan(get_all_drives(), {k: v for k, v in SUPPORTED_EXTS.items() if v in {"audio", "image"}})),
-            ("📁 Scan Specific Folder / External USB Drive...", "#37474f", self.scan_custom_folder),
+            ("📁 Scan All Types in Specific Folder / USB Drive...", "#37474f", self.scan_custom_folder),
         ]
 
         for txt, color, cmd in scan_buttons:
@@ -3070,6 +3238,7 @@ class ResearchStudioGUI:
             ("🚀 Open Visual Library Studio (0 Sec + Reader/Cut Bridge)", "#00897b", self.launch_existing_studio),
             ("🔄 Rebuild Studio HTML from Database (Update Interface)", "#0277bd", self.rebuild_studio_html),
             ("📂 Load / Import Existing Database (.json)...", "#00695c", self.import_existing_database),
+            ("⚡ Enable Auto-Start Background Reader Bridge (Windows)", "#3949ab", self.toggle_windows_startup_bridge),
             ("🧠 Conceptual Concordance & Knowledge Graph", "#5e35b1", self.run_knowledge_graph_gui),
             ("🔌 Toggle Auto-Watch Mode for External USB Drives", "#455a64", self.toggle_auto_watch),
             ("🧹 Quarantine Verified Duplicate Files (True SHA-256)", "#ad1457", self.quarantine_duplicates_gui),
@@ -3184,6 +3353,64 @@ class ResearchStudioGUI:
             return
         self.is_busy = True
         threading.Thread(target=self._worker_scan, args=(paths, allowed_exts), daemon=True).start()
+
+    def _get_selected_exts_from_checkboxes(self):
+        chosen_cats = {cat for cat, var in self.cat_vars.items() if var.get()}
+        if not chosen_cats:
+            return {}
+        return {ext: cat for ext, cat in SUPPORTED_EXTS.items() if cat in chosen_cats}
+
+    def scan_checked_categories(self):
+        allowed = self._get_selected_exts_from_checkboxes()
+        if not allowed:
+            messagebox.showwarning("No Category Selected", "Please tick at least one file category checkbox above (e.g. PDF).")
+            return
+        self.start_scan(get_all_drives(), allowed)
+
+    def scan_checked_in_folder(self):
+        allowed = self._get_selected_exts_from_checkboxes()
+        if not allowed:
+            messagebox.showwarning("No Category Selected", "Please tick at least one file category checkbox above (e.g. PDF).")
+            return
+        folder = filedialog.askdirectory(title="Select Folder or External USB Drive to Scan")
+        if folder:
+            self.start_scan([folder], allowed)
+
+    def toggle_windows_startup_bridge(self):
+        if sys.platform != "win32":
+            messagebox.showinfo(
+                "Background Bridge",
+                "On macOS/Linux, you can run with '--bridge-only' in background at login. "
+                "Even without it, the HTML Book Reader now automatically opens PDFs in Standalone Browser Mode!",
+            )
+            return
+        try:
+            startup_dir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+            startup_dir.mkdir(parents=True, exist_ok=True)
+            vbs_path = startup_dir / "DrFarooq_Research_Studio_Bridge.vbs"
+            if vbs_path.is_file():
+                vbs_path.unlink()
+                self.log("Removed background Reader Bridge from Windows Startup.")
+                messagebox.showinfo("Startup Disabled", "Background Reader Bridge removed from Windows Startup.")
+                return
+            if getattr(sys, "frozen", False):
+                cmd = f'"{sys.executable}" --bridge-only'
+            else:
+                run_py = Path(__file__).resolve().parents[2] / "run.py"
+                target_script = run_py if run_py.is_file() else Path(__file__).resolve()
+                pythonw = Path(sys.executable).with_name("pythonw.exe")
+                py_exe = str(pythonw) if pythonw.is_file() else sys.executable
+                cmd = f'"{py_exe}" "{target_script}" --bridge-only'
+            vbs_content = f'Set WshShell = CreateObject("WScript.Shell")\nWshShell.Run "{cmd.replace(chr(34), chr(34)*2)}", 0, False\n'
+            vbs_path.write_text(vbs_content, encoding="utf-8")
+            self.log("Enabled silent Auto-Start Reader Bridge on Windows login!")
+            messagebox.showinfo(
+                "Auto-Start Enabled",
+                "Silent Background Reader Bridge is now enabled!\n\n"
+                "Even after restarting your PC, you can open My_Ultimate_Library.html directly and flip pages in the 3D Book Reader immediately.",
+            )
+        except Exception as e:
+            messagebox.showerror("Startup Error", f"Could not update Windows Startup:\n{e}")
 
     def scan_custom_folder(self):
         folder = filedialog.askdirectory(title="Select Folder or External USB Drive to Scan")
@@ -3574,6 +3801,13 @@ def main():
         pass
 
     start_background_bridge()
+    if "--bridge-only" in sys.argv:
+        try:
+            while True:
+                time.sleep(60)
+        except KeyboardInterrupt:
+            return
+
     app_root = tk.Tk()
     MAIN_TK_ROOT = app_root
     ResearchStudioGUI(app_root)

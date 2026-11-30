@@ -14,13 +14,14 @@
 
 ## Key Features
 
-- **Instant Local Search Across 60+ Formats** — Search titles, folders, dates, extensions, ZIP contents, and document snippets across `.pdf`, `.epub`, `.djvu`, `.docx`, `.pptx`, `.xlsx`, `.tex`, `.bib`, `.md`, `.txt`, images, audio, and video without lag.
-- **Classic 3D Two-Page Flip-Book Reader** — Hardcover reading desk with 2-page spread or single-page mode, automatic **RTL (Urdu/Arabic)** and **LTR (English)** layout, Paper / Sepia / Night themes, zoom, bookmarks, auto-resume, and optional paper-turn sound.
+- **Custom File-Type Checkboxes & Fast Selective Scanning** — Tick only the file categories you want (`PDF`, `E-Books`, `Word`, `PPT`, `Excel`, `Text`, `Audio`, `Video`, `Images`, `ZIP`) to index only relevant files without waiting for unwanted media.
+- **Portable Mode & 1-Click Database Import** — Place an existing `library_database.json` beside the executable to run portably, or click **Load / Import Existing Database (.json)...** inside the app to restore your entire archive in 0 seconds.
+- **Instant Local Search, Logical Sorting & One-Click Filter Reset** — Search across 60+ formats without lag, sort cleanly with leading numbers/brackets ignored (`Title`, `Folder → Title`, `Category → Title`, `Date`, `Size`, `Pages`), and clear all active filters back to Page 1 with **Reset Filters**.
+- **Classic 3D Two-Page Flip-Book Reader (Works Even After Reboot)** — Hardcover reading desk with 2-page spread or single-page mode, automatic **RTL (Urdu/Arabic)** and **LTR (English)** layout, **50%–300% Smooth Zoom** (`+ / −`, `Ctrl + Mouse Wheel`, or `Double-Click`) with drag-to-pan, Paper / Sepia / Night themes, bookmarks, auto-resume, optional **Auto-Start Background Bridge**, and automatic **Standalone Browser PDF Fallback** when the desktop app is closed.
 - **Area Crop & Offline OCR (Urdu / Arabic / English)** — Drag to select any paragraph or diagram on a scanned PDF page to export as PNG or extract editable text locally using Tesseract OCR.
-- **Auto-Bibliography Generator** — Generate print-ready alphabetical bibliographies separated cleanly into **Urdu (الف–ی)** and **English (A–Z)** sections.
+- **Auto-Bibliography Generator (PDF, Copy & MS Word)** — Generate print-ready alphabetical bibliographies separated cleanly into **Urdu (الف–ی)** and **English (A–Z)** sections, with 1-click **Copy All Bibliography** and **Download MS Word (`.doc`)**.
 - **Conceptual Concordance & Knowledge Graph** — Search thinkers and concepts across PDFs, Word docs, PowerPoint slides, and text files to generate an interactive co-occurrence concept web and citation dossier.
-- **Smart Non-Destructive Indexing** — Incremental merging skips unchanged files in seconds; offline USB/external drives remain searchable in your catalog with an *Offline* badge until reconnected.
-- **Safe Duplicate Quarantine & File Management** — Detect exact SHA-256 duplicates and move them safely to a quarantine folder; reveal files in your OS file manager, move them, or send them to a recoverable bin.
+- **Smart Non-Destructive Indexing & Safe Duplicate Quarantine** — Incremental merging skips unchanged files in seconds; detect exact SHA-256 duplicates and move them safely to a quarantine folder.
 - **Bilingual User Guide Included** — Open the built-in English + Urdu [User Guide](docs/User_Guide.html) directly from the app.
 
 ---
@@ -32,7 +33,7 @@ Your scholarship belongs strictly to you:
 - **100% Local Indexing:** All scanning, thumbnail generation, OCR, and database storage happen entirely on your own device.
 - **Zero Telemetry & Zero Cloud Uploads:** No analytics, no tracking beacons, no accounts, and no internet connection required.
 - **Token-Secured Local Bridge:** The companion localhost bridge (`127.0.0.1:8765`) is protected by a per-user random secret token and origin checks.
-- **Standard OS User-Data Storage:** Your database, OCR cache, quarantine folder, and generated library HTML are stored in your operating system's standard user-data directory (via `platformdirs`), never inside read-only program folders:
+- **Portable Mode & Standard OS User-Data Storage:** If an existing `library_database.json` is placed next to the executable, the app automatically runs in **Portable Mode** from that folder; otherwise, all data is stored in your OS user-data directory (via `platformdirs`):
   - **Windows:** `%LOCALAPPDATA%\DrFarooqResearchStudio`
   - **macOS:** `~/Library/Application Support/DrFarooqResearchStudio`
   - **Linux:** `~/.local/share/DrFarooqResearchStudio`
