@@ -1,0 +1,53 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Packaging & build artifacts (Nuitka, PyInstaller, setuptools)
+build/
+dist/
+*.dist/
+*.build/
+*.onefile-build/
+*.app/
+*.egg-info/
+*.spec
+*.exe
+*.bin
+*.dmg
+*.AppImage
+*.sha256
+SHA256SUMS.txt
+
+# Local runtime databases, caches, generated studio files & tokens
+library_database.json
+library_database.json.tmp.*
+ocr_text_cache.json
+ocr_text_cache.json.tmp.*
+My_Ultimate_Library.html
+Conceptual_Research_Dossier.html
+library_data_*.js
+.studio_bridge_token
+Duplicate_Books_Quarantine/
+Deleted_Files_Bin/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

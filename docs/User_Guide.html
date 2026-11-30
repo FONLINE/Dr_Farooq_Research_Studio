@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-lang="both">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>User Guide — Dr. Farooq Hussain Shah Digital Research Archive & Book Reader Studio</title>
+<style>
+    :root {
+        --bg: #0e1217;
+        --bg-grad: radial-gradient(circle at 18% 0%, rgba(77, 182, 172, 0.12), transparent 45%),
+                   radial-gradient(circle at 85% 12%, rgba(244, 201, 93, 0.09), transparent 40%);
+        --surface: #151b23;
+        --surface-soft: #1b232e;
+        --border: rgba(159, 176, 195, 0.16);
+        --text: #e6edf3;
+        --muted: #9fb0c3;
+        --teal: #4db6ac;
+        --teal-soft: rgba(77, 182, 172, 0.14);
+        --gold: #f4c95d;
+        --gold-soft: rgba(244, 201, 93, 0.12);
+        --blue: #6cb6ff;
+        --purple: #c287e8;
+        --code-bg: #0b0f14;
+        --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+    [data-theme="paper"] {
+        --bg: #f6f1e7;
+        --bg-grad: radial-gradient(circle at 20% 0%, rgba(168, 132, 76, 0.10), transparent 45%);
+        --surface: #fcf8f0;
+        --surface-soft: #f1e8d8;
+        --border: rgba(94, 71, 42, 0.18);
+        --text: #2c231a;
+        --muted: #695847;
+        --teal: #0f766e;
+        --teal-soft: rgba(15, 118, 110, 0.10);
+        --gold: #9a6700;
+        --gold-soft: rgba(154, 103, 0, 0.10);
+        --blue: #1d4ed8;
+        --purple: #7e22ce;
+        --code-bg: #efe6d5;
+        --shadow: 0 8px 24px rgba(68, 48, 24, 0.08);
+    }
+    [data-theme="light"] {
+        --bg: #f4f7fa;
+        --bg-grad: radial-gradient(circle at 20% 0%, rgba(15, 118, 110, 0.08), transparent 45%);
+        --surface: #ffffff;
+        --surface-soft: #f1f5f9;
+        --border: rgba(15, 23, 42, 0.11);
+        --text: #1e293b;
+        --muted: #52637a;
+        --teal: #0d9488;
+        --teal-soft: rgba(13, 148, 136, 0.10);
+        --gold: #b45309;
+        --gold-soft: rgba(180, 83, 9, 0.10);
+        --blue: #2563eb;
+        --purple: #7c3aed;
+        --code-bg: #eef2f6;
+        --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+        margin: 0;
+        background-color: var(--bg);
+        background-image: var(--bg-grad);
+        color: var(--text);
+        font-family: 'Segoe UI', system-ui, -apple-system, Tahoma, 'Jameel Noori Nastaleeq', sans-serif;
+        line-height: 1.75;
+        transition: background-color 0.25s ease, color 0.25s ease;
+    }
+
+    /* Calm Sticky Top Bar */
+    .topbar {
+        position: sticky;
+        top: 0;
+        z-index: 100;
+        backdrop-filter: blur(12px);
+        background: color-mix(in srgb, var(--bg) 86%, transparent);
+        border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 10px 18px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+    }
+    .nav-links {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+    }
+    .nav-links a {
+        text-decoration: none;
+        color: var(--muted);
+        font-size: 13.5px;
+        font-weight: 600;
+        padding: 5px 11px;
+        border-radius: 999px;
+        transition: 0.2s;
+    }
+    .nav-links a:hover {
+        color: var(--text);
+        background: var(--surface-soft);
+    }
+    .pref-controls {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        flex-wrap: wrap;
+    }
+    .pill-btn {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        padding: 5px 11px;
+        border-radius: 999px;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: 0.2s;
+        font-family: inherit;
+    }
+    .pill-btn:hover { border-color: var(--teal); }
+    .pill-btn.active {
+        background: var(--teal);
+        color: #fff;
+        border-color: var(--teal);
+    }
+
+    .container {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 26px 18px 64px 18px;
+    }
+
+    /* Relaxing Hero Card */
+    .hero {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 22px;
+        padding: 36px 24px 30px 24px;
+        text-align: center;
+        margin-bottom: 28px;
+        box-shadow: var(--shadow);
+        position: relative;
+        overflow: hidden;
+    }
+    .hero::before {
+        content: "";
+        position: absolute;
+        inset: 0 0 auto 0;
+        height: 4px;
+        background: linear-gradient(90deg, var(--teal), var(--gold), var(--purple));
+    }
+    .author-avatar {
+        width: 108px;
+        height: 108px;
+        border-radius: 50%;
+        object-fit: cover;
+        border: 3px solid var(--gold);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+        margin-bottom: 12px;
+        background: #fff;
+    }
+    .hero h1 {
+        margin: 6px 0 8px 0;
+        font-size: clamp(22px, 3.8vw, 32px);
+        color: var(--teal);
+        letter-spacing: -0.3px;
+    }
+    .gift-en {
+        color: var(--gold);
+        font-size: clamp(14.5px, 2.2vw, 17px);
+        font-weight: 700;
+        margin: 4px 0;
+    }
+    .gift-ur {
+        direction: rtl;
+        font-family: 'Jameel Noori Nastaleeq', Tahoma, serif;
+        color: var(--gold);
+        font-size: clamp(20px, 3.2vw, 25px);
+        margin: 6px 0 10px 0;
+        line-height: 1.9;
+    }
+    .hero-badges {
+        display: flex;
+        justify-content: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 12px;
+    }
+    .badge {
+        font-size: 12.5px;
+        padding: 4px 12px;
+        border-radius: 999px;
+        background: var(--surface-soft);
+        border: 1px solid var(--border);
+        color: var(--muted);
+        font-weight: 600;
+    }
+
+    /* Language Filter Visibility */
+    [data-lang="en"] .lang-ur { display: none !important; }
+    [data-lang="ur"] .lang-en { display: none !important; }
+    [data-lang="en"] .dual-grid,
+    [data-lang="ur"] .dual-grid { grid-template-columns: 1fr; }
+
+    .section-title {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin: 34px 0 14px 0;
+    }
+    .section-title h2 {
+        margin: 0;
+        font-size: 21px;
+        color: var(--text);
+    }
+    .section-title .ur-sub {
+        direction: rtl;
+        font-family: 'Jameel Noori Nastaleeq', Tahoma, serif;
+        font-size: 23px;
+        color: var(--teal);
+    }
+
+    .dual-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 18px;
+        margin-bottom: 22px;
+    }
+
+    .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        padding: 22px 24px;
+        margin-bottom: 20px;
+        box-shadow: var(--shadow);
+    }
+    .dual-grid .card { margin-bottom: 0; }
+
+    .card h3 {
+        margin: 0 0 12px 0;
+        font-size: 18px;
+        color: var(--blue);
+    }
+    .urdu-block {
+        direction: rtl;
+        text-align: right;
+        font-family: 'Jameel Noori Nastaleeq', Tahoma, serif;
+        font-size: 19.5px;
+        line-height: 2.0;
+    }
+    .urdu-block h3 {
+        font-size: 24px;
+        color: var(--teal);
+        margin-bottom: 10px;
+    }
+
+    code {
+        background: var(--code-bg);
+        color: var(--teal);
+        padding: 2px 7px;
+        border-radius: 6px;
+        font-family: 'Consolas', 'Courier New', monospace;
+        font-size: 0.88em;
+        border: 1px solid var(--border);
+        direction: ltr;
+        display: inline-block;
+    }
+
+    /* Highlight Banner */
+    .calm-banner {
+        background: linear-gradient(135deg, var(--teal-soft), var(--gold-soft));
+        border: 1px solid var(--border);
+        border-left: 4px solid var(--teal);
+        border-radius: 18px;
+        padding: 22px 24px;
+        margin-bottom: 24px;
+    }
+
+    /* Feature Cards */
+    .features-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
+        gap: 16px;
+        margin-bottom: 24px;
+    }
+    .feat-box {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 20px;
+        box-shadow: var(--shadow);
+        transition: transform 0.2s ease, border-color 0.2s ease;
+    }
+    .feat-box:hover {
+        transform: translateY(-3px);
+        border-color: var(--teal);
+    }
+    .feat-icon {
+        width: 42px;
+        height: 42px;
+        border-radius: 12px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 20px;
+        margin-bottom: 10px;
+        background: var(--teal-soft);
+    }
+    .feat-box.purple .feat-icon { background: rgba(194, 135, 232, 0.16); }
+    .feat-box.gold .feat-icon { background: var(--gold-soft); }
+    .feat-box.blue .feat-icon { background: rgba(108, 182, 255, 0.16); }
+    .feat-box h4 {
+        margin: 0 0 8px 0;
+        font-size: 16.5px;
+        color: var(--text);
+    }
+    .feat-box p {
+        margin: 0;
+        font-size: 14px;
+        color: var(--muted);
+    }
+
+    /* Flip-Book Controls Strip */
+    .shortcut-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+        gap: 12px;
+        margin-top: 14px;
+    }
+    .shortcut-pill {
+        background: var(--surface-soft);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 12px 14px;
+        font-size: 13.5px;
+    }
+    .shortcut-pill strong {
+        display: block;
+        color: var(--teal);
+        margin-bottom: 3px;
+    }
+
+    /* Table */
+    .table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        border-radius: 14px;
+        border: 1px solid var(--border);
+    }
+    table {
+        width: 100%;
+        border-collapse: collapse;
+        min-width: 640px;
+        background: var(--surface);
+    }
+    th, td {
+        padding: 13px 16px;
+        border-bottom: 1px solid var(--border);
+        text-align: left;
+        font-size: 14px;
+        vertical-align: top;
+    }
+    th {
+        background: var(--surface-soft);
+        color: var(--teal);
+        font-weight: 700;
+    }
+    tr:last-child td { border-bottom: none; }
+    .ur-cell {
+        direction: rtl;
+        text-align: right;
+        font-family: 'Jameel Noori Nastaleeq', Tahoma, serif;
+        font-size: 18.5px;
+    }
+
+    /* Relaxing Accordion FAQ */
+    details.faq-item {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 14px 18px;
+        margin-bottom: 12px;
+    }
+    details.faq-item summary {
+        cursor: pointer;
+        font-weight: 700;
+        font-size: 15px;
+        color: var(--text);
+        list-style: none;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+    }
+    details.faq-item summary::after {
+        content: "+";
+        font-size: 20px;
+        color: var(--teal);
+        font-weight: 400;
+    }
+    details.faq-item[open] summary::after { content: "−"; }
+    details.faq-item .faq-body {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 14.5px;
+    }
+
+    .footer {
+        text-align: center;
+        margin-top: 40px;
+        padding: 24px 18px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        color: var(--muted);
+        font-size: 14px;
+    }
+    .footer strong { color: var(--gold); }
+
+    @media (max-width: 780px) {
+        .dual-grid { grid-template-columns: 1fr; }
+        .card { padding: 18px; }
+        .author-avatar { width: 92px; height: 92px; }
+    }
+    @media print {
+        .topbar { display: none; }
+        body { background: #fff; color: #111; }
+        .card, .hero, .feat-box { box-shadow: none; break-inside: avoid; }
+    }
+</style>
+</head>
+<body>
+
+<nav class="topbar">
+    <div class="topbar-inner">
+        <div class="nav-links">
+            <a href="#quickstart">🚀 Quick Start</a>
+            <a href="#flipbook">📖 3D Flip-Book</a>
+            <a href="#features">✨ Features</a>
+            <a href="#dashboard">🖥️ Dashboard</a>
+            <a href="#security">🛡️ Security & Speed</a>
+            <a href="#faq">❓ FAQ</a>
+        </div>
+        <div class="pref-controls">
+            <button class="pill-btn active" id="langBoth" onclick="setLang('both')">🌐 Both</button>
+            <button class="pill-btn" id="langEn" onclick="setLang('en')">English</button>
+            <button class="pill-btn" id="langUr" onclick="setLang('ur')">اردو</button>
+            <span style="opacity:0.35;">|</span>
+            <button class="pill-btn active" id="themeDark" onclick="setTheme('dark')">🌙 Dark</button>
+            <button class="pill-btn" id="themePaper" onclick="setTheme('paper')">📜 Paper</button>
+            <button class="pill-btn" id="themeLight" onclick="setTheme('light')">☀️ Light</button>
+        </div>
+    </div>
+</nav>
+
+<div class="container">
+    <header class="hero">
+        <img src="../assets/author_photo.jpg" alt="Dr. Farooq Hussain Shah" class="author-avatar" onerror="this.style.display='none'">
+        <h1>📚 Digital Research Archive & Classic Book Reader Studio (PRO)</h1>
+        <div class="gift-en lang-en">✨ A Loving Academic Gift from Dr. Farooq Hussain Shah &amp; Gemini to All Students &amp; Scholars ✨</div>
+        <div class="gift-ur lang-ur">✨ ڈاکٹر فاروق حسین شاہ اور جیمینائی (Gemini) کی جانب سے محبتوں بھرا علمی تحفہ تمام طلبہ و اساتذہ کے نام ✨</div>
+        <div class="hero-badges">
+            <span class="badge">🆓 100% Free &amp; Offline</span>
+            <span class="badge">📖 True 3D Two-Page Flip-Book</span>
+            <span class="badge">🛡️ Token-Secured Local Bridge</span>
+            <span class="badge">🤲 Sadaqah Jariyah for Noble Parents</span>
+        </div>
+    </header>
+
+    <!-- Smart Non-Destructive Database -->
+    <section class="calm-banner">
+        <div class="dual-grid">
+            <div class="lang-en">
+                <h3 style="margin:0 0 8px 0; color:var(--teal);">⚡ Smart Non-Destructive Database (Zero Wasted Time)</h3>
+                <p style="margin:0; font-size:14.5px;">
+                    Once your books are indexed in <code>library_database.json</code>, your work is safely preserved with crash-safe atomic saves.
+                    <br>• <strong>0-Second Launch:</strong> Click <em>"Open Visual Library Studio"</em> (or open <code>My_Ultimate_Library.html</code>) to browse immediately without scanning.
+                    <br>• <strong>Smart Incremental Merge:</strong> When you add new books and scan again, unchanged files are skipped in seconds and only new/updated files are merged.
+                </p>
+            </div>
+            <div class="urdu-block lang-ur">
+                <h3 style="margin:0 0 6px 0; color:var(--gold);">⚡ اسمارٹ ڈیٹا بیس نظام (وقت کی بچت اور مکمل تحفظ)</h3>
+                <p style="margin:0;">
+                    ایک بار آپ کی کتب <code>library_database.json</code> میں محفوظ ہو جائیں تو <strong>پچھلی محنت کبھی ضائع نہیں ہوتی!</strong>
+                    <br>• <strong>صفر سیکنڈ میں فوری رسائی:</strong> دوبارہ اسکین کیے بغیر <em>"Open Visual Library Studio"</em> دبائیں یا سیدھا <code>My_Ultimate_Library.html</code> کھول لیں۔
+                    <br>• <strong>صرف نئی کتب کا اضافہ:</strong> نئی کتابیں ڈال کر دوبارہ اسکین کرنے پر سافٹ ویئر پرانی ہزاروں کتابوں کو چند سیکنڈ میں نظر انداز کر کے <strong>صرف نئی کتابیں</strong> شامل کرے گا۔
+                </p>
+            </div>
+        </div>
+    </section>
+
+    <!-- Quick Start -->
+    <div id="quickstart" class="section-title">
+        <h2>🚀 Quick Start &amp; Calm Setup</h2>
+        <span class="ur-sub lang-ur">آغاز اور محفوظ استعمال کے آسان مراحل</span>
+    </div>
+    <div class="dual-grid">
+        <div class="card lang-en">
+            <h3>3 Simple Steps to Begin</h3>
+            <ol style="padding-left:20px; margin:0;">
+                <li><strong>Keep a Dedicated Folder:</strong> Place the app inside one permanent folder (e.g., <code>D:\My_Research_Studio</code>) so your database, OCR cache, and HTML studio stay together.</li>
+                <li><strong>Launch Your Preferred Way:</strong>
+                    <ul>
+                        <li><strong>EXE App:</strong> Double-click <code>Doctor_Farooq_Research_Studio.exe</code> (if Windows SmartScreen appears, click <em>More info &rarr; Run anyway</em>).</li>
+                        <li><strong>Open-Source Python (Zero AV Warnings):</strong> Double-click <code>Start_Research_Studio.bat</code> or run <code>Doctor_PC_Master_Archive.py</code> directly.</li>
+                    </ul>
+                </li>
+                <li><strong>Scan &amp; Enjoy:</strong> Pick any scan button on the dashboard. After any code update, click <strong>🔄 Rebuild Studio HTML from Database</strong> once to refresh the browser interface.</li>
+            </ol>
+        </div>
+
+        <div class="card urdu-block lang-ur">
+            <h3>شروع کرنے کے ۳ آسان مراحل</h3>
+            <ol style="padding-right:22px; margin:0;">
+                <li><strong>مستقل فولڈر بنائیں:</strong> سافٹ ویئر کو کسی محفوظ ڈرائیو (مثلاً <code>D:\My_Studio</code>) میں رکھیں تاکہ ڈیٹا بیس اور اسٹوڈیو فائلیں ایک جگہ محفوظ رہیں۔</li>
+                <li><strong>چلانے کے دو محفوظ طریقے:</strong>
+                    <ul>
+                        <li><strong>EXE ایپ:</strong> <code>Doctor_Farooq_Research_Studio.exe</code> پر ڈبل کلک کریں (اگر ونڈوز پیغام دے تو <em>More info &rarr; Run anyway</em> دبائیں)۔</li>
+                        <li><strong>اوپن سورس محفوظ طریقہ:</strong> براہِ راست <code>Start_Research_Studio.bat</code> یا <code>Doctor_PC_Master_Archive.py</code> چلائیں—اس پر کوئی اینٹی وائرس اعتراض نہیں کرتا۔</li>
+                    </ul>
+                </li>
+                <li><strong>اسکین اور مطالعہ:</strong> ڈیش بورڈ سے اپنی مرضی کا بٹن دبائیں۔ کوڈ اپ ڈیٹ کرنے کے بعد ایک بار <strong>🔄 Rebuild Studio HTML</strong> ضرور دبائیں۔</li>
+            </ol>
+        </div>
+    </div>
+
+    <!-- True 3D Flip-Book Reader Highlight -->
+    <div id="flipbook" class="section-title">
+        <h2>📖 Classic 3D Flip-Book Reader</h2>
+        <span class="ur-sub lang-ur">حقیقی کتاب جیسا تھری ڈی فلپ بُک ریڈر</span>
+    </div>
+    <div class="card">
+        <div class="dual-grid" style="margin-bottom:14px;">
+            <div class="lang-en">
+                <p style="margin:0; color:var(--muted);">
+                    Right-click any book (or click <strong>📖 Open in Classic Book Reader</strong> in the Inspector) to step into a calm, distraction-free reading desk with a hardcover binding, center spine shadow, two-sided 3D page turns, and instant page preloading.
+                </p>
+            </div>
+            <div class="urdu-block lang-ur">
+                <p style="margin:0;">
+                    کسی بھی کتاب پر رائٹ کلک کریں اور <strong>Classic Book Reader</strong> کھولیں—اب یہ حقیقی کھلی کتاب کی طرح دو صفحات، درمیانی جلد کے سائے، تھری ڈی ورق پلٹنے اور ہلکی سی کاغذ کی آواز کے ساتھ کھلتی ہے۔
+                </p>
+            </div>
+        </div>
+        <div class="shortcut-grid">
+            <div class="shortcut-pill"><strong>📖 2-Page / Single Toggle</strong>Open as a real 2-page spread (LTR English or RTL Urdu) or switch to 1-page mode anytime.</div>
+            <div class="shortcut-pill"><strong>👆 Corner Peel &amp; Drag</strong>Hover the bottom page corners to peek, click the corner, drag horizontally, or use <code>←</code> / <code>→</code> keys.</div>
+            <div class="shortcut-pill"><strong>🔊 Paper-Flip Sound</strong>Optional offline paper-rustle sound effect with a 1-click mute toggle in the toolbar.</div>
+            <div class="shortcut-pill"><strong>🎨 Eye-Comfort Themes</strong>Switch between <em>Paper</em>, warm <em>Sepia</em>, and <em>Night</em> reading modes plus Zoom (+/-).</div>
+            <div class="shortcut-pill"><strong>✂️ Photoshop Area Crop</strong>Click <em>Select Area</em>, drag over any scanned paragraph or diagram, and extract text (OCR) or download PNG.</div>
+            <div class="shortcut-pill"><strong>📑 Cite &amp; Auto-Resume</strong>One-click formatted Urdu/English citations, bookmarks, and automatic Resume Book button.</div>
+        </div>
+    </div>
+
+    <!-- Core Features -->
+    <div id="features" class="section-title">
+        <h2>✨ Everything Included in One Studio</h2>
+        <span class="ur-sub lang-ur">تمام علمی و تحقیقی سہولیات ایک جگہ</span>
+    </div>
+    <div class="features-grid">
+        <div class="feat-box purple">
+            <div class="feat-icon">⚡</div>
+            <h4>Instant Debounced Search</h4>
+            <p>Search tens of thousands of titles, folders, dates, extensions, ZIP contents, and text previews smoothly without typing lag.</p>
+        </div>
+        <div class="feat-box blue">
+            <div class="feat-icon">📚</div>
+            <h4>Auto-Bibliography Generator</h4>
+            <p>Select or filter any set of books and generate a print-ready alphabetical bibliography separating <strong>Urdu (الف–ی)</strong> and <strong>English (A–Z)</strong> sources.</p>
+        </div>
+        <div class="feat-box gold">
+            <div class="feat-icon">🧠</div>
+            <h4>Knowledge Graph &amp; Concordance</h4>
+            <p>Map thinkers and concepts across PDFs, Word docs, PowerPoint slides (<code>.pptx</code>), and text notes into an interactive visual web.</p>
+        </div>
+        <div class="feat-box">
+            <div class="feat-icon">🖱️</div>
+            <h4>Right-Click File Manager</h4>
+            <p>Open in Book Reader, reveal in Windows Explorer, Cut (Move) to another folder, or safely move to <code>Deleted_Files_Bin</code>.</p>
+        </div>
+    </div>
+
+    <!-- Dashboard Buttons Table -->
+    <div id="dashboard" class="section-title">
+        <h2>🖥️ Dashboard Buttons Reference</h2>
+        <span class="ur-sub lang-ur">ڈیش بورڈ بٹنوں کی مکمل تفصیل</span>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Dashboard Button</th>
+                    <th class="lang-en">What It Does (English)</th>
+                    <th class="ur-cell lang-ur">اردو وضاحت</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><strong>🌐 Scan ALL Connected Drives</strong></td>
+                    <td class="lang-en">Indexes all supported books, slides, media &amp; archives across connected drives and merges into your database.</td>
+                    <td class="ur-cell lang-ur">تمام ڈرائیوز کو اسکین کر کے موجودہ ڈیٹا بیس میں نئی فائلیں شامل کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>📕 Scan ONLY PDF &amp; E-Books</strong></td>
+                    <td class="lang-en">Fast book-only indexing (<code>.pdf</code>, <code>.epub</code>, <code>.djvu</code>, <code>.mobi</code>) without multimedia load.</td>
+                    <td class="ur-cell lang-ur">بغیر کسی اضافی لوڈ کے صرف پی ڈی ایف اور ای بکس کا کتب خانہ بناتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>📽️ Scan Presentations &amp; Word</strong></td>
+                    <td class="lang-en">Indexes <code>.pptx</code>, <code>.ppt</code>, <code>.docx</code>, <code>.xlsx</code>, <code>.tex</code> &amp; text notes.</td>
+                    <td class="ur-cell lang-ur">پاورپوائنٹ سلائیڈز، ورڈ مقالات، ایکسل اور ٹیکسٹ نوٹس اکٹھا کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>🎬 Videos / 🎧 Audio &amp; Images</strong></td>
+                    <td class="lang-en">Dedicated indexing for video lectures, podcasts, audio recordings, and images.</td>
+                    <td class="ur-cell lang-ur">صرف ویڈیوز، آڈیو لیکچرز یا تصاویر کی الگ لائبریری تیار کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>📁 Scan Specific Folder / USB</strong></td>
+                    <td class="lang-en">Pick a single folder or newly connected USB drive to merge cleanly into your archive.</td>
+                    <td class="ur-cell lang-ur">کسی ایک مخصوص فولڈر یا نئی یو ایس بی ڈرائیو کو لائبریری میں ضم کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>🚀 Open Visual Library Studio</strong></td>
+                    <td class="lang-en">Opens <code>My_Ultimate_Library.html</code> instantly (0 sec) while keeping the Book Reader &amp; File Bridge running.</td>
+                    <td class="ur-cell lang-ur">صفر سیکنڈ میں ویب اسٹوڈیو کھولتا ہے اور بک ریڈر و کٹ/ڈیلیٹ برج چالو رکھتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>🔄 Rebuild Studio HTML</strong></td>
+                    <td class="lang-en">Regenerates the browser UI from your existing database—run this once after any app update.</td>
+                    <td class="ur-cell lang-ur">موجودہ ڈیٹا بیس سے نیا اور اپ ڈیٹ شدہ ویب انٹرفیس دوبارہ تیار کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>🧠 Conceptual Concordance</strong></td>
+                    <td class="lang-en">Searches concepts across PDFs, Word, PowerPoint &amp; text files and generates an interactive Knowledge Graph.</td>
+                    <td class="ur-cell lang-ur">اصطلاحات و مفکرین کے اقتباسات اور باہمی فکری نقشہ تیار کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>🔌 Auto-Watch External USB</strong></td>
+                    <td class="lang-en">Automatically detects and indexes any USB/external hard drive you plug in while active.</td>
+                    <td class="ur-cell lang-ur">کوئی بھی نئی یو ایس بی لگانے پر خودکار طریقے سے اسے لائبریری میں شامل کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>🧹 Quarantine Duplicates</strong></td>
+                    <td class="lang-en">Moves verified SHA-256 duplicates safely to <code>Duplicate_Books_Quarantine</code> and updates the database.</td>
+                    <td class="ur-cell lang-ur">حقیقی ڈپلیکیٹ فائلوں کو الگ محفوظ فولڈر میں منتقل کر کے ڈیٹا بیس صاف کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>🔍 Offline Urdu OCR Indexer</strong></td>
+                    <td class="lang-en">Extracts searchable Urdu/Arabic/English text from scanned PDFs using local Tesseract OCR.</td>
+                    <td class="ur-cell lang-ur">سکینڈ اردو کتب کا متن پڑھ کر انہیں سرچ اور اقتباس کے قابل بناتا ہے</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <!-- Security & Performance -->
+    <div id="security" class="section-title">
+        <h2>🛡️ Built-In Privacy, Security &amp; Speed</h2>
+        <span class="ur-sub lang-ur">مکمل رازداری، سیکیورٹی اور تیز رفتاری</span>
+    </div>
+    <div class="card">
+        <div class="dual-grid">
+            <div class="lang-en">
+                <ul style="margin:0; padding-left:20px; color:var(--muted);">
+                    <li><strong style="color:var(--text);">100% Local &amp; Offline:</strong> No files, titles, or notes ever leave your computer.</li>
+                    <li><strong style="color:var(--text);">Token-Protected Local Bridge:</strong> The background bridge on port <code>8765</code> requires a unique secret token (<code>.studio_bridge_token</code>) and blocks external websites from accessing your files.</li>
+                    <li><strong style="color:var(--text);">Multi-Threaded PDF Cache:</strong> Open PDFs and rendered pages are cached in memory for smooth, lag-free flipping.</li>
+                    <li><strong style="color:var(--text);">Crash-Safe Atomic Saves:</strong> Database updates write to a temporary file first before replacing, protecting your archive from power-loss corruption.</li>
+                </ul>
+            </div>
+            <div class="urdu-block lang-ur">
+                <ul style="margin:0; padding-right:22px;">
+                    <li><strong>مکمل آف لائن اور محفوظ:</strong> آپ کی کوئی کتاب، فائل یا نوٹ کبھی انٹرنیٹ پر نہیں جاتا۔</li>
+                    <li><strong>ٹوکن پروٹیکٹڈ لوکل برج:</strong> پورٹ <code>8765</code> خفیہ ٹوکن (<code>.studio_bridge_token</code>) کے بغیر کسی بیرونی ویب سائٹ کو رسائی نہیں دیتا۔</li>
+                    <li><strong>تیز رفتار کیشنگ:</strong> کھلی ہوئی پی ڈی ایف کتب اور صفحات میموری میں محفوظ رہتے ہیں تاکہ ورق پلٹنا فوری ہو۔</li>
+                    <li><strong>محفوظ ڈیٹا بیس سیو:</strong> بجلی جانے کی صورت میں بھی آپ کا ڈیٹا بیس خراب ہونے سے محفوظ رہتا ہے۔</li>
+                </ul>
+            </div>
+        </div>
+    </div>
+
+    <!-- Calm FAQ -->
+    <div id="faq" class="section-title">
+        <h2>❓ Quick Help &amp; FAQ</h2>
+        <span class="ur-sub lang-ur">عام سوالات اور فوری رہنمائی</span>
+    </div>
+    <details class="faq-item">
+        <summary>Why does the Book Reader say "Studio App Not Running" or "Forbidden"?</summary>
+        <div class="faq-body">
+            Keep the Studio GUI window open in the background while reading PDFs in your browser. If you recently updated <code>Doctor_PC_Master_Archive.py</code>, click <strong>🔄 Rebuild Studio HTML from Database</strong> once so the HTML file syncs with your new local security token.
+        </div>
+    </details>
+    <details class="faq-item">
+        <summary>How do I get the best 2-Page Flip-Book experience for Urdu books?</summary>
+        <div class="faq-body">
+            The reader automatically detects Urdu/Arabic titles and switches to <strong>Right-to-Left (RTL)</strong> spread order (Page 1 on the right, Page 2 on the left). You can also toggle <strong>Direction</strong>, <strong>📖 2-Page Spread</strong>, <strong>🔊 Sound</strong>, or <strong>📜 Paper / 📙 Sepia / 🌙 Night</strong> anytime from the top toolbar.
+        </div>
+    </details>
+    <details class="faq-item">
+        <summary>What happens when I disconnect an external USB hard drive?</summary>
+        <div class="faq-body">
+            Your indexed books remain searchable in the catalog with an <strong>Offline</strong> badge so you still know which drive holds them. Reconnect the drive anytime to open or read them immediately.
+        </div>
+    </details>
+
+    <footer class="footer">
+        <strong>✨ ڈاکٹر فاروق حسین شاہ اور جیمینائی (Gemini) کی جانب سے محبتوں بھرا تحفہ تمام طلبہ و اساتذہ کے نام ✨</strong><br>
+        Dedicated to All Students, Teachers, and Research Scholars | Sadaqah Jariyah for Noble Parents
+    </footer>
+</div>
+
+<script>
+function setTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('guide_theme', theme);
+    ['Dark', 'Paper', 'Light'].forEach(t => {
+        const el = document.getElementById('theme' + t);
+        if (el) el.classList.toggle('active', t.toLowerCase() === theme);
+    });
+}
+function setLang(lang) {
+    document.documentElement.setAttribute('data-lang', lang);
+    localStorage.setItem('guide_lang', lang);
+    ['Both', 'En', 'Ur'].forEach(l => {
+        const el = document.getElementById('lang' + l);
+        if (el) el.classList.toggle('active', l.toLowerCase() === lang);
+    });
+}
+(function initPrefs() {
+    const t = localStorage.getItem('guide_theme') || 'dark';
+    const l = localStorage.getItem('guide_lang') || 'both';
+    setTheme(t);
+    setLang(l);
+})();
+</script>
+</body>
+</html>
