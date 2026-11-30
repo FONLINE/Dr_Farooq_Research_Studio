@@ -61,7 +61,15 @@ except ImportError:
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
-DATA_DIR = get_data_dir()
+def resolve_active_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if (exe_dir / "library_database.json").is_file():
+            return exe_dir
+    return get_data_dir()
+
+
+DATA_DIR = resolve_active_data_dir()
 
 
 def get_author_photo_path():
@@ -2618,7 +2626,10 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
         if self._allowed_origin() is None:
             return False
         token = self.headers.get("X-Studio-Token") or params.get("token", [""])[0]
-        return bool(token) and hmac.compare_digest(token, BRIDGE_TOKEN)
+        if not token:
+            return False
+        active_token = get_or_create_bridge_token()
+        return hmac.compare_digest(token, active_token) or hmac.compare_digest(token, BRIDGE_TOKEN)
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -3062,6 +3073,7 @@ class ResearchStudioGUI:
         studio_buttons = [
             ("🚀 Open Visual Library Studio (0 Sec + Reader/Cut Bridge)", "#00897b", self.launch_existing_studio),
             ("🔄 Rebuild Studio HTML from Database (Update Interface)", "#0277bd", self.rebuild_studio_html),
+            ("📂 Load / Import Existing Database (.json)...", "#00695c", self.import_existing_database),
             ("🧠 Conceptual Concordance & Knowledge Graph", "#5e35b1", self.run_knowledge_graph_gui),
             ("🔌 Toggle Auto-Watch Mode for External USB Drives", "#455a64", self.toggle_auto_watch),
             ("🧹 Quarantine Verified Duplicate Files (True SHA-256)", "#ad1457", self.quarantine_duplicates_gui),
@@ -3206,10 +3218,12 @@ class ResearchStudioGUI:
                 try:
                     mtime = os.path.getmtime(full_path)
                     size_mb = round(os.path.getsize(full_path) / (1024 * 1024), 2)
-                    if full_path in db and db[full_path].get("mtime") == mtime and len(db[full_path].get("hash", "")) == 64:
-                        db[full_path]["drive_label"] = drv_label
-                        db[full_path]["type"] = ftype
-                        continue
+                    if full_path in db and db[full_path].get("thumb"):
+                        old_mtime = float(db[full_path].get("mtime") or 0)
+                        if abs(old_mtime - float(mtime)) < 5.0:
+                            db[full_path]["drive_label"] = drv_label
+                            db[full_path]["type"] = ftype
+                            continue
 
                     is_new = full_path not in db
                     file_hash = get_file_hash(full_path)
@@ -3250,6 +3264,31 @@ class ResearchStudioGUI:
             self.log("Studio launched in your default web browser!")
         finally:
             self.is_busy = False
+
+    def import_existing_database(self):
+        if self.is_busy:
+            messagebox.showinfo("Busy", "Another operation is currently in progress. Please wait.")
+            return
+        selected = filedialog.askopenfilename(
+            title="Select Existing library_database.json File",
+            filetypes=[("JSON Database", "*.json"), ("All Files", "*.*")],
+        )
+        if not selected:
+            return
+        try:
+            with open(selected, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or len(data) == 0:
+                messagebox.showerror("Invalid Database", "The selected JSON file is empty or not a valid library database.")
+                return
+            if Path(selected).resolve() != Path(DB_FILE).resolve():
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(selected, DB_FILE)
+            self.refresh_status_bar()
+            self.log(f"Loaded existing database ({len(data):,} indexed files) from: {selected}")
+            self.rebuild_studio_html()
+        except Exception as e:
+            messagebox.showerror("Import Error", f"Could not load database:\n{e}")
 
     def rebuild_studio_html(self):
         if self.is_busy:
