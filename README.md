@@ -1,6 +1,6 @@
 # Dr. Farooq Research Studio
 
-### Digital Research Archive & Classic 3D Book Reader Studio
+### Digital Research Archive & Classic 3D Book Reader
 
 > *A free, open-source academic gift from **Dr. Farooq Hussain Shah** to students, teachers, and research scholars around the world.*
 
@@ -14,17 +14,15 @@
 
 ## Key Features
 
-- **Custom File-Type Checkboxes & Fast Selective Scanning** — Tick only the file categories you want (`PDF`, `E-Books`, `Word`, `PPT`, `Excel`, `Text`, `Audio`, `Video`, `Images`, `ZIP`) to index only relevant files without waiting for unwanted media.
-- **Portable Mode & 1-Click Database Import** — Place an existing `library_database.json` beside the executable to run portably, or click **Load / Import Existing Database (.json)...** inside the app to restore your entire archive in 0 seconds.
-- **Instant Local Search, Logical Sorting & One-Click Filter Reset** — Search across 60+ formats without lag, sort cleanly with leading numbers/brackets ignored (`Title`, `Folder → Title`, `Category → Title`, `Date`, `Size`, `Pages`), and clear all active filters back to Page 1 with **Reset Filters**.
+- **Custom File-Type Checkboxes & Fast Selective Scanning** — Tick only the file categories you want (`PDF`, `E-Books`, `Word`, `PPT`, `Excel`, `Text`, `Audio`, `Video`, `Images`, `ZIP`) to scan connected drives or a specific folder without indexing unwanted file types.
+- **Multiple Database Profiles, Clear Index & Portable Isolation** — Create new empty `.json` database profiles, switch between existing `.json` databases in 0 seconds without copying large files, clear the active index safely without touching files on disk, and isolate data inside `Studio_Data` for `_DEV`/`_TEST`/portable folders.
+- **Dashboard Analytics, Quick Search, Logical Sorting & Tags** — View live counts of PDFs, Docs/PPT, Media, and total GB, jump directly into filtered browser search via **Quick Search**, sort cleanly with leading brackets/numbers ignored, save per-book **Research Tags & Notes** in the Inspector, and reset all filters to Page 1 with **Reset Filters**.
 - **Classic 3D Two-Page Flip-Book Reader (Works Even After Reboot)** — Hardcover reading desk with 2-page spread or single-page mode, automatic **RTL (Urdu/Arabic)** and **LTR (English)** layout, **50%–300% Smooth Zoom** (`+ / −`, `Ctrl + Mouse Wheel`, or `Double-Click`) with drag-to-pan, Paper / Sepia / Night themes, bookmarks, auto-resume, optional **Auto-Start Background Bridge**, and automatic **Standalone Browser PDF Fallback** when the desktop app is closed.
-- **Area Crop & Offline OCR (Urdu / Arabic / English)** — Drag to select any paragraph or diagram on a scanned PDF page to export as PNG or extract editable text locally using Tesseract OCR.
-- **Auto-Bibliography Generator (PDF, Copy & MS Word)** — Generate print-ready alphabetical bibliographies separated cleanly into **Urdu (الف–ی)** and **English (A–Z)** sections, with 1-click **Copy All Bibliography** and **Download MS Word (`.doc`)**.
-- **Conceptual Concordance & Knowledge Graph** — Search thinkers and concepts across PDFs, Word docs, PowerPoint slides, and text files to generate an interactive co-occurrence concept web and citation dossier.
-- **Smart Non-Destructive Indexing & Safe Duplicate Quarantine** — Incremental merging skips unchanged files in seconds; detect exact SHA-256 duplicates and move them safely to a quarantine folder.
+- **Area Crop & Permanent Urdu / Arabic / English OCR** — Auto-downloads `urd.traineddata` when needed, enhances scanned Nastaliq contrast, and permanently caches extracted text for single PDFs or batch libraries (any page count), plus drag-to-crop area selection in the reader.
+- **Interactive Bibliography (Live Search, Highlight, Copy & MS Word)** — Generate alphabetical bibliographies separated cleanly into **Urdu (الف–ی)** and **English (A–Z)** sections with live search & yellow highlighting, folder paths, 1-click **Copy Visible**, and **Download Word (`.doc`)**.
+- **In-Browser & Desktop Conceptual Concordance & Knowledge Graph** — Launch **Concordance** directly from the web library toolbar or desktop GUI to map thinkers and concepts across PDFs, Word docs, PowerPoint slides, and text notes, and export citations to **MS Word**.
+- **Smart Non-Destructive Indexing, Duplicate Quarantine & Missing-Link Cleanup** — Incremental merging skips unchanged files in seconds; quarantine verified SHA-256 duplicates safely and clean entries for files removed outside the app.
 - **Bilingual User Guide Included** — Open the built-in English + Urdu [User Guide](docs/User_Guide.html) directly from the app.
-
----
 
 ## Privacy Guarantee
 
