@@ -68,6 +68,14 @@ def resolve_active_data_dir() -> Path:
         exe_dir = Path(sys.executable).resolve().parent
         if (exe_dir / "library_database.json").is_file():
             return exe_dir
+        if (exe_dir / "Studio_Data").is_dir():
+            return exe_dir / "Studio_Data"
+    else:
+        repo_root = Path(__file__).resolve().parents[2]
+        local_studio = repo_root / "Studio_Data"
+        if local_studio.is_dir() or repo_root.name.upper().endswith(("_DEV", "_TEST", "_BACKUP")):
+            local_studio.mkdir(parents=True, exist_ok=True)
+            return local_studio
     return get_data_dir()
 
 
@@ -93,12 +101,51 @@ def get_embedded_author_photo():
     return ""
 
 
-DB_FILE = DATA_DIR / "library_database.json"
+ACTIVE_DB_CFG = DATA_DIR / ".active_database_path"
+
+
+def resolve_initial_db_file() -> Path:
+    try:
+        if ACTIVE_DB_CFG.is_file():
+            saved = Path(ACTIVE_DB_CFG.read_text(encoding="utf-8").strip())
+            if saved.suffix.lower() == ".json" and (saved.is_file() or saved.parent.is_dir()):
+                return saved
+    except Exception:
+        pass
+    return DATA_DIR / "library_database.json"
+
+
+DB_FILE = resolve_initial_db_file()
 OCR_CACHE_FILE = DATA_DIR / "ocr_text_cache.json"
-HTML_OUTPUT = DATA_DIR / "My_Ultimate_Library.html"
+HTML_OUTPUT = DB_FILE.resolve().parent / "My_Ultimate_Library.html" if DB_FILE.parent.is_dir() else (DATA_DIR / "My_Ultimate_Library.html")
 DOSSIER_OUTPUT = DATA_DIR / "Conceptual_Research_Dossier.html"
 QUARANTINE_FOLDER = DATA_DIR / "Duplicate_Books_Quarantine"
 TRASH_FOLDER = DATA_DIR / "Deleted_Files_Bin"
+
+
+def get_active_output_dir() -> Path:
+    try:
+        p = Path(DB_FILE).resolve().parent
+        if p.is_dir():
+            return p
+    except Exception:
+        pass
+    return DATA_DIR
+
+
+def get_html_output_path() -> Path:
+    return get_active_output_dir() / "My_Ultimate_Library.html"
+
+
+def set_active_db_file(new_path: Path):
+    global DB_FILE, HTML_OUTPUT
+    DB_FILE = Path(new_path).resolve()
+    HTML_OUTPUT = get_html_output_path()
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        ACTIVE_DB_CFG.write_text(str(DB_FILE), encoding="utf-8")
+    except Exception:
+        pass
 MAX_RENDER_MB = 150
 CHUNK_SIZE = 8000
 LOCAL_PORT = 8765
@@ -538,8 +585,8 @@ def extract_media_metadata(filepath, ftype, size_mb):
     return None, 0, ""
 
 
-def load_database(filepath=DB_FILE):
-    target = Path(filepath)
+def load_database(filepath=None):
+    target = Path(filepath) if filepath is not None else Path(DB_FILE)
     lock = OCR_LOCK if target == Path(OCR_CACHE_FILE) else DB_LOCK
     with lock:
         if target.is_file():
@@ -551,8 +598,8 @@ def load_database(filepath=DB_FILE):
         return {}
 
 
-def save_database(db, filepath=DB_FILE):
-    target = Path(filepath)
+def save_database(db, filepath=None):
+    target = Path(filepath) if filepath is not None else Path(DB_FILE)
     lock = OCR_LOCK if target == Path(OCR_CACHE_FILE) else DB_LOCK
     tmp_path = Path(f"{target}.tmp.{os.getpid()}.{threading.get_ident()}")
     with lock:
@@ -619,28 +666,33 @@ def generate_html_interface(db):
                 "s": info.get("size_mb", 0),
                 "d": 1 if is_dup else 0,
                 "sn": info.get("snippet", ""),
+                "nt": info.get("note", ""),
+                "tg": info.get("tag", ""),
                 "img": thumb_val,
             }
         )
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    for old_f in DATA_DIR.glob("library_data_*.js"):
+    out_dir = get_active_output_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old_f in out_dir.glob("library_data_*.js"):
         try:
             old_f.unlink()
         except Exception:
             pass
 
+    build_ts = int(time.time())
+    db_sig = f"{Path(DB_FILE).name}::{len(items_list)}"
     script_tags = []
     for chunk_idx in range(0, max(1, len(items_list)), CHUNK_SIZE):
         part_num = (chunk_idx // CHUNK_SIZE) + 1
         chunk_name = f"library_data_{part_num}.js"
-        chunk_path = DATA_DIR / chunk_name
+        chunk_path = out_dir / chunk_name
         chunk_slice = items_list[chunk_idx : chunk_idx + CHUNK_SIZE]
         with chunk_path.open("w", encoding="utf-8") as js_f:
             js_f.write("window.LIBRARY_BOOKS = (window.LIBRARY_BOOKS || []).concat(")
             json.dump(chunk_slice, js_f, ensure_ascii=False, separators=(",", ":"))
             js_f.write(");")
-        script_tags.append(f'<script src="{chunk_name}"></script>')
+        script_tags.append(f'<script src="{chunk_name}?v={build_ts}"></script>')
 
     scripts_block = "\n".join(script_tags)
 
@@ -1233,6 +1285,7 @@ def generate_html_interface(db):
 
 <script>
 const BRIDGE_TOKEN = {json.dumps(BRIDGE_TOKEN)};
+const DB_SIGNATURE = {json.dumps(db_sig)};
 let currentMode = 'all';
 let currentPage = 1;
 const PAGE_SIZE = 120;
@@ -1264,7 +1317,7 @@ let audioCtx = null;
 const FAST_COLLATOR = new Intl.Collator(['ur', 'en'], {{ numeric: true, sensitivity: 'base' }});
 function cleanSortKey(str) {{
     return String(str || '')
-        .replace(/^[\s\-_\.\(\)\[\]\{{\}}"'«»؛،:0-9]+/, '')
+        .replace(/^[\\s\\-_\\.\\(\\)\\[\\]\\{{\\}}\"'«»؛،:0-9]+/, '')
         .trim();
 }}
 function compareLogicalTitles(aTitle, bTitle) {{
@@ -1419,16 +1472,28 @@ function deleteRealFile(id) {{
 }}
 
 function initLibrary() {{
+    try {{
+        const prevSig = localStorage.getItem("drfarooq_db_sig");
+        if (prevSig !== DB_SIGNATURE) {{
+            localStorage.removeItem("drfarooq_filter_state");
+            localStorage.setItem("drfarooq_db_sig", DB_SIGNATURE);
+        }}
+    }} catch (e) {{}}
+
     const books = window.LIBRARY_BOOKS || [];
     if (books.length === 0) {{
-        document.getElementById('statsTitle').innerText = "Error: No library data loaded!";
+        document.getElementById('statsTitle').innerText = "📚 Dr. Farooq Research Studio — Empty Archive (0 Files)";
+        document.getElementById('bookGrid').innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:48px 20px; color:#90a4ae; background:#15181e; border:1px dashed #37474f; border-radius:14px;">
+            <h3 style="color:#ffd54f; margin-top:0;">No Books in This Database Profile Yet</h3>
+            <p>Use the desktop Studio window to scan your folders or switch to an existing <code>.json</code> database profile.</p>
+        </div>`;
         return;
     }}
     BOOKS_BY_ID.clear();
     for (let i = 0; i < books.length; i++) {{
         const b = books[i];
         BOOKS_BY_ID.set(b.id, b);
-        b._q = `${{b.t || ''}} ${{b.e || ''}} ${{b.f || ''}} ${{b.dl || ''}} ${{b.dt || ''}} ${{b.sn || ''}}`.toLowerCase();
+        b._q = `${{b.t || ''}} ${{b.e || ''}} ${{b.f || ''}} ${{b.dl || ''}} ${{b.dt || ''}} ${{b.tg || ''}} ${{b.nt || ''}} ${{b.sn || ''}}`.toLowerCase();
     }}
     updateHeaderStats();
     updateResumeButtonUI();
@@ -1462,8 +1527,12 @@ function initLibrary() {{
 
     populateExtensionFilter('all');
 
-    // Run session restore ONCE without double-sorting huge arrays
-    if (!restoreLibrarySession()) {{
+    const urlParams = new URLSearchParams(window.location.search);
+    const initialQ = urlParams.get('q');
+    if (initialQ) {{
+        document.getElementById('search').value = initialQ;
+        resetAndFilter(1);
+    }} else if (!restoreLibrarySession()) {{
         resetAndFilter(1);
     }}
 }}
@@ -1746,6 +1815,12 @@ function showInspector(id) {{
         <div class="insp-row"><strong>Folder:</strong> ${{escapeHtml(b.f)}}</div>
         <div class="insp-row"><strong>Size:</strong> ${{b.s}} MB ${{b.pg > 0 ? '| Pages/Slides: ' + b.pg : ''}}</div>
         <div class="insp-row"><strong>Path:</strong><br><span style="font-size:11.5px; color:#90a4ae;">${{escapeHtml(b.p)}}</span></div>
+        <div style="background:#1c222b; border:1px solid #2e3846; border-radius:8px; padding:8px; margin:8px 0;">
+            <div style="font-size:12px; color:#ffd54f; font-weight:bold; margin-bottom:4px;">🏷️ Research Tag &amp; Personal Note:</div>
+            <input type="text" id="inspTagInput" value="${{escapeHtml(b.tg || '')}}" placeholder="Tag (e.g. Chapter 2, Iqbal, Important)..." style="width:100%; padding:5px 9px; border-radius:6px; border:1px solid #374151; background:#0c0e12; color:#fff; font-size:12.5px; margin-bottom:5px; direction:auto;">
+            <textarea id="inspNoteInput" rows="2" placeholder="Write personal research notes..." style="width:100%; padding:5px 9px; border-radius:6px; border:1px solid #374151; background:#0c0e12; color:#e4e6eb; font-size:12.5px; font-family:inherit; direction:auto;">${{escapeHtml(b.nt || '')}}</textarea>
+            <button onclick="saveBookNoteAndTag(${{b.id}})" style="background:#00695c; color:#fff; width:100%; margin-top:4px; padding:5px; border-radius:6px; font-size:12px; font-weight:bold;">💾 Save Note &amp; Tag</button>
+        </div>
         ${{snippetHtml}}
         <div class="insp-actions">
             ${{readerBtnHtml}}
@@ -1757,6 +1832,25 @@ function showInspector(id) {{
         </div>
     `;
     panel.classList.add('open');
+}}
+
+function saveBookNoteAndTag(id) {{
+    const b = getBookById(id);
+    if (!b) return;
+    const tagVal = (document.getElementById('inspTagInput')?.value || '').trim();
+    const noteVal = (document.getElementById('inspNoteInput')?.value || '').trim();
+    b.tg = tagVal;
+    b.nt = noteVal;
+    b._q = `${{b.t || ''}} ${{b.e || ''}} ${{b.f || ''}} ${{b.dl || ''}} ${{b.dt || ''}} ${{b.tg || ''}} ${{b.nt || ''}} ${{b.sn || ''}}`.toLowerCase();
+    callLocalBridge("save_note", {{ path: b.p, tag: tagVal, note: noteVal }}, "POST").then(res => {{
+        if (res.status === "ok") {{
+            alert("✅ Research Tag & Note saved permanently!");
+        }} else {{
+            alert("Saved locally in session (keep Studio running to save to database).");
+        }}
+    }}).catch(() => {{
+        alert("Keep Studio App running in background to save notes permanently.");
+    }});
 }}
 
 function closeInspector(shouldRender = true) {{
@@ -2544,37 +2638,41 @@ function generateBibliography(onlySelected) {{
         .sort((a, b) => a.t.localeCompare(b.t, 'en', {{ numeric: true, sensitivity: 'base' }}));
 
     const urduRows = urduBooks.map(b => `
-        <li><strong>${{escapeHtml(b.t)}}</strong> — [فولڈر: ${{escapeHtml(b.f)}} | صفحات: ${{b.pg || 'N/A'}} | سال: ${{b.yr || 'N/A'}}]</li>
+        <li class="bib-item"><strong>${{escapeHtml(b.t)}}</strong> — [فولڈر: <em>${{escapeHtml(b.f)}}</em> | صفحات: ${{b.pg || 'N/A'}} | سال: ${{b.yr || 'N/A'}}]<br><small style="color:#555; direction:ltr; display:inline-block;">📂 ${{escapeHtml(b.p)}}</small></li>
     `).join('');
 
     const engRows = englishBooks.map(b => `
-        <li><strong>${{escapeHtml(b.t)}}</strong> — [Folder: ${{escapeHtml(b.f)}} | Pages: ${{b.pg || 'N/A'}} | Year: ${{b.yr || 'N/A'}}]</li>
+        <li class="bib-item"><strong>${{escapeHtml(b.t)}}</strong> — [Folder: <em>${{escapeHtml(b.f)}}</em> | Pages: ${{b.pg || 'N/A'}} | Year: ${{b.yr || 'N/A'}}]<br><small style="color:#555;">📂 ${{escapeHtml(b.p)}}</small></li>
     `).join('');
 
-    const bibHtml = `<!DOCTYPE html>
+        const bibHtml = `<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
 <title>Academic Bibliography — Dr. Farooq Hussain Shah Research Studio</title>
 <style>
-    body {{ font-family: 'Georgia', 'Jameel Noori Nastaleeq', serif; background: #fff; color: #111; max-width: 900px; margin: 30px auto; padding: 25px; line-height: 1.9; }}
-    .banner {{ text-align: center; border-bottom: 2px solid #222; padding-bottom: 14px; margin-bottom: 25px; }}
-    .toolbar-bib {{ display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }}
-    .print-btn {{ background: #00897b; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14.5px; cursor: pointer; font-weight: bold; }}
-    .copy-btn {{ background: #1565c0; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14.5px; cursor: pointer; font-weight: bold; }}
-    .word-btn {{ background: #4527a0; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14.5px; cursor: pointer; font-weight: bold; }}
+    body {{ font-family: 'Georgia', 'Jameel Noori Nastaleeq', serif; background: #fff; color: #111; max-width: 940px; margin: 24px auto; padding: 25px; line-height: 1.85; }}
+    .banner {{ text-align: center; border-bottom: 2px solid #222; padding-bottom: 14px; margin-bottom: 22px; }}
+    .toolbar-bib {{ display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 18px; background: #f4f6f9; padding: 12px; border-radius: 10px; border: 1px solid #d0d7de; }}
+    .bib-search {{ flex: 1; min-width: 240px; padding: 9px 14px; border-radius: 20px; border: 1px solid #00897b; font-size: 14.5px; outline: none; }}
+    .print-btn {{ background: #00897b; color: #fff; border: none; padding: 9px 16px; border-radius: 6px; font-size: 14px; cursor: pointer; font-weight: bold; }}
+    .copy-btn {{ background: #1565c0; color: #fff; border: none; padding: 9px 16px; border-radius: 6px; font-size: 14px; cursor: pointer; font-weight: bold; }}
+    .word-btn {{ background: #4527a0; color: #fff; border: none; padding: 9px 16px; border-radius: 6px; font-size: 14px; cursor: pointer; font-weight: bold; }}
     @media print {{ .toolbar-bib {{ display: none; }} }}
     .urdu-sec {{ direction: rtl; text-align: right; font-family: 'Jameel Noori Nastaleeq', Tahoma, serif; font-size: 20px; margin-bottom: 35px; }}
     .eng-sec {{ direction: ltr; text-align: left; font-size: 15.5px; }}
     h2 {{ color: #00695c; border-bottom: 1px solid #ccc; padding-bottom: 5px; }}
-    li {{ margin-bottom: 8px; }}
+    li {{ margin-bottom: 10px; padding: 4px 6px; border-radius: 5px; }}
+    mark {{ background: #ffe066; color: #000; padding: 1px 4px; border-radius: 3px; font-weight: bold; }}
 </style>
 </head>
 <body>
     <div class="toolbar-bib">
-        <button class="print-btn" onclick="window.print()">🖨️ Print / Save as PDF</button>
-        <button class="copy-btn" id="copyBibBtn" onclick="copyAllBibliography()">📋 Copy All Bibliography (For Word / Text)</button>
-        <button class="word-btn" onclick="downloadWordBibliography()">📘 Download MS Word (.doc)</button>
+        <input type="text" id="bibSearchBox" class="bib-search" oninput="filterAndHighlightBib()" placeholder="🔍 Search title, author, folder, or year inside bibliography...">
+        <span id="bibMatchCount" style="font-size:13.5px; font-weight:bold; color:#00695c;">Showing: ${{pool.length}}</span>
+        <button class="print-btn" onclick="window.print()">🖨️ Print / Save PDF</button>
+        <button class="copy-btn" id="copyBibBtn" onclick="copyAllBibliography()">📋 Copy Visible (Word / Text)</button>
+        <button class="word-btn" onclick="downloadWordBibliography()">📘 Download Word (.doc)</button>
     </div>
     <div id="bibContentArea">
         <div class="banner">
@@ -2582,21 +2680,54 @@ function generateBibliography(onlySelected) {{
             <p>Total Entries: <strong>${{pool.length}}</strong> (Urdu: ${{urduBooks.length}} | English/Other: ${{englishBooks.length}})<br>
             Generated by <strong>Dr. Farooq Hussain Shah &amp; Gemini Research Studio</strong></p>
         </div>
-        ${{urduBooks.length > 0 ? `<div class="urdu-sec"><h2>اردو کتب و مصادر (الف بائی ترتیب)</h2><ol>${{urduRows}}</ol></div>` : ''}}
-        ${{englishBooks.length > 0 ? `<div class="eng-sec"><h2>English &amp; International Sources (Alphabetical A–Z)</h2><ol>${{engRows}}</ol></div>` : ''}}
+        ${{urduBooks.length > 0 ? `<div class="urdu-sec"><h2>اردو کتب و مصادر (الف بائی ترتیب)</h2><ol id="urduBibList">${{urduRows}}</ol></div>` : ''}}
+        ${{englishBooks.length > 0 ? `<div class="eng-sec"><h2>English &amp; International Sources (Alphabetical A–Z)</h2><ol id="engBibList">${{engRows}}</ol></div>` : ''}}
     </div>
-    <script>
+    <` + `script>
+    const ORIGINAL_ITEMS = [];
+    document.querySelectorAll('.bib-item').forEach(li => {{
+        ORIGINAL_ITEMS.push({{ el: li, html: li.innerHTML, text: li.innerText.toLowerCase() }});
+    }});
+    function escReg(s) {{
+    const special = new Set(['.', '*', '+', '?', '^', '$', '{{', '}}', '(', ')', '|', '[', ']', '\\\\']);
+    return Array.from(String(s ?? ''))
+        .map(ch => special.has(ch) ? '\\\\' + ch : ch)
+        .join('');
+    }}
+    function filterAndHighlightBib() {{
+        const q = (document.getElementById('bibSearchBox').value || '').trim();
+        const ql = q.toLowerCase();
+        let shown = 0;
+        const rx = q ? new RegExp('(' + escReg(q) + ')', 'gi') : null;
+        ORIGINAL_ITEMS.forEach(item => {{
+            if (!ql || item.text.includes(ql)) {{
+                item.el.style.display = '';
+                shown++;
+                if (rx) {{
+                    item.el.innerHTML = item.html.replace(/(<[^>]+>)|([^<]+)/g, (m, tag, txt) => {{
+                        if (tag) return tag;
+                        return txt.replace(rx, '<mark>$1</mark>');
+                    }});
+                }} else {{
+                    item.el.innerHTML = item.html;
+                }}
+            }} else {{
+                item.el.style.display = 'none';
+            }}
+        }});
+        document.getElementById('bibMatchCount').innerText = 'Showing: ' + shown;
+    }}
     function copyAllBibliography() {{
-        const area = document.getElementById('bibContentArea');
-        const txt = area ? area.innerText.trim() : document.body.innerText.trim();
-        navigator.clipboard.writeText(txt).then(() => {{
+        const visible = ORIGINAL_ITEMS.filter(it => it.el.style.display !== 'none').map((it, idx) => (idx + 1) + '. ' + it.el.innerText.trim());
+        navigator.clipboard.writeText(visible.join('\\n\\n')).then(() => {{
             const btn = document.getElementById('copyBibBtn');
-            if (btn) {{ btn.innerText = '✅ Copied to Clipboard!'; setTimeout(() => btn.innerText = '📋 Copy All Bibliography (For Word / Text)', 2500); }}
-            alert('Complete bibliography copied to clipboard! Paste directly into MS Word or any text editor.');
+            if (btn) {{ btn.innerText = '✅ Copied (' + visible.length + ')!'; setTimeout(() => btn.innerText = '📋 Copy Visible (Word / Text)', 2500); }}
+            alert('Copied ' + visible.length + ' bibliography entries to clipboard!');
         }});
     }}
     function downloadWordBibliography() {{
-        const area = document.getElementById('bibContentArea');
+        const area = document.getElementById('bibContentArea').cloneNode(true);
+        area.querySelectorAll('.bib-item').forEach(li => {{ if (li.style.display === 'none') li.remove(); }});
         const docHtml = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"></head><body>' + area.innerHTML + '</body></html>';
         const blob = new Blob(['\ufeff', docHtml], {{ type: 'application/msword;charset=utf-8' }});
         const a = document.createElement('a');
@@ -2604,7 +2735,7 @@ function generateBibliography(onlySelected) {{
         a.download = 'Academic_Bibliography_Dr_Farooq.doc';
         a.click();
     }}
-    <\/script>
+    <` + `/script>
 </body>
 </html>`;
 
@@ -2799,11 +2930,21 @@ function submitWebConcordance() {{
     }});
 }}
 
-window.onload = initLibrary;
+window.addEventListener('DOMContentLoaded', () => {{
+    try {{
+        initLibrary();
+    }} catch (err) {{
+        console.error(err);
+        const st = document.getElementById('statsTitle');
+        if (st) st.innerText = "⚠️ UI Initialization Error: " + (err && err.message ? err.message : err);
+    }}
+}});
 </script>
 </body>
 </html>"""
 
+    global HTML_OUTPUT
+    HTML_OUTPUT = out_dir / "My_Ultimate_Library.html"
     with open(HTML_OUTPUT, "w", encoding="utf-8") as f:
         f.write(html_content)
 
@@ -2933,6 +3074,22 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(200, {"status": "deleted"})
             except Exception as e:
                 self.send_json(500, {"status": "error", "message": str(e)})
+        elif parsed.path == "/save_note":
+            note_txt = params.get("note", [""])[0]
+            tag_txt = params.get("tag", [""])[0]
+            if not target_path:
+                self.send_json(400, {"status": "error", "message": "Missing file path."})
+                return
+            try:
+                db = load_database()
+                if target_path in db:
+                    db[target_path]["note"] = note_txt
+                    db[target_path]["tag"] = tag_txt
+                    save_database(db)
+                self.send_json(200, {"status": "ok"})
+            except Exception as e:
+                self.send_json(500, {"status": "error", "message": str(e)})
+
         elif parsed.path == "/run_concordance":
             raw_terms = params.get("terms", [""])[0]
             folder_kw = params.get("filter", [""])[0]
@@ -2948,6 +3105,25 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                     return
                 webbrowser.open(dossier_uri)
                 self.send_json(200, {"status": "ok", "count": count, "url": dossier_uri})
+            except Exception as e:
+                self.send_json(500, {"status": "error", "message": str(e)})
+
+        elif parsed.path == "/ping":
+            self.send_json(200, {"status": "ok", "version": "2.3.0", "db": str(DB_FILE)})
+
+        elif parsed.path == "/save_note":
+            note_txt = params.get("note", [""])[0]
+            tag_txt = params.get("tag", [""])[0]
+            if not target_path:
+                self.send_json(400, {"status": "error", "message": "Missing file path."})
+                return
+            try:
+                db = load_database()
+                if target_path in db:
+                    db[target_path]["note"] = note_txt
+                    db[target_path]["tag"] = tag_txt
+                    save_database(db)
+                self.send_json(200, {"status": "ok"})
             except Exception as e:
                 self.send_json(500, {"status": "error", "message": str(e)})
 
@@ -3361,26 +3537,26 @@ UI_FONT, MONO_FONT = get_ui_fonts()
 class ResearchStudioGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("Dr. Farooq Hussain Shah — Digital Research Archive & Book Reader Studio")
-        self.root.geometry("960x700")
-        self.root.minsize(660, 500)
+        self.root.title("Dr. Farooq Research Studio — Digital Archive & 3D Book Reader")
+        self.root.geometry("1060x820")
+        self.root.minsize(780, 660)
         self.root.configure(bg="#0c0f14")
         self.is_busy = False
         self.auto_watch_active = False
         self._apply_window_icon()
 
         # Responsive Root Grid Configuration
-        self.root.grid_rowconfigure(2, weight=1)
+        self.root.grid_rowconfigure(3, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
 
         # Top Hero Banner
-        header = tk.Frame(root, bg="#151a22", bd=1, relief="solid", padx=16, pady=12)
-        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        header = tk.Frame(root, bg="#151a22", bd=1, relief="solid", padx=16, pady=10)
+        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
 
         photo_path = get_author_photo_path()
         if photo_path and HAS_PIL:
             try:
-                pil_img = Image.open(photo_path).resize((64, 64))
+                pil_img = Image.open(photo_path).resize((60, 60))
                 self.avatar_img = ImageTk.PhotoImage(pil_img)
                 tk.Label(header, image=self.avatar_img, bg="#ffd54f", bd=2).pack(side="left", padx=(0, 14))
             except Exception:
@@ -3391,7 +3567,7 @@ class ResearchStudioGUI:
 
         tk.Label(
             title_box,
-            text="📚 Digital Research Archive & Classic Book Reader Studio (PRO)",
+            text="📚 Dr. Farooq Research Studio — Digital Archive & 3D Book Reader",
             font=(UI_FONT, 14, "bold"),
             fg="#4db6ac",
             bg="#151a22",
@@ -3424,15 +3600,40 @@ class ResearchStudioGUI:
         self._make_button(util_box, "📖 User Guide", "#263238", self.open_user_guide, pady=4, padx=10).pack(fill="x", pady=2)
         self._make_button(util_box, "📂 Data Folder", "#263238", self.open_data_folder, pady=4, padx=10).pack(fill="x", pady=2)
 
-        # Responsive Two-Column Button Grid
+        # Interactive Analytics & Quick Search Bar
+        dash_strip = tk.Frame(root, bg="#13171f", bd=1, relief="solid", padx=12, pady=7)
+        dash_strip.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 4))
+
+        self.analytics_lbl = tk.Label(
+            dash_strip,
+            text="",
+            font=(UI_FONT, 9, "bold"),
+            fg="#ffd54f",
+            bg="#13171f",
+            anchor="w",
+        )
+        self.analytics_lbl.pack(side="left", fill="x", expand=True)
+
+        quick_box = tk.Frame(dash_strip, bg="#13171f")
+        quick_box.pack(side="right")
+        tk.Label(quick_box, text="🔍 Quick Search:", bg="#13171f", fg="#80cbc4", font=(UI_FONT, 9, "bold")).pack(side="left", padx=(0, 6))
+        self.quick_search_entry = tk.Entry(quick_box, width=26, bg="#0c0e12", fg="#fff", insertbackground="#fff", font=(UI_FONT, 9))
+        self.quick_search_entry.pack(side="left", padx=(0, 6))
+        self.quick_search_entry.bind("<Return>", lambda _e: self.quick_search_in_studio())
+        self._make_button(quick_box, "Go ↗", "#00897b", self.quick_search_in_studio, padx=10, pady=2).pack(side="left")
+
+        self.root.grid_rowconfigure(2, weight=0)
+        self.root.grid_rowconfigure(3, weight=1)
+
+        # Responsive Balanced Two-Column Button Grid (uniform="cols" guarantees equal column width)
         btn_container = tk.Frame(root, bg="#0c0f14")
-        btn_container.grid(row=1, column=0, sticky="ew", padx=14, pady=4)
-        btn_container.grid_columnconfigure(0, weight=1)
-        btn_container.grid_columnconfigure(1, weight=1)
+        btn_container.grid(row=2, column=0, sticky="ew", padx=14, pady=4)
+        btn_container.grid_columnconfigure(0, weight=1, uniform="cols")
+        btn_container.grid_columnconfigure(1, weight=1, uniform="cols")
 
         left_col = tk.LabelFrame(
             btn_container,
-            text=" 1. Selective Indexing & Scanning ",
+            text=" 1. Selective Indexing & Database Profiles ",
             font=(UI_FONT, 10, "bold"),
             fg="#80cbc4",
             bg="#13171f",
@@ -3455,6 +3656,8 @@ class ResearchStudioGUI:
         # Custom Selective Category Checkboxes (e.g. ONLY PDFs)
         cb_frame = tk.Frame(left_col, bg="#13171f")
         cb_frame.pack(fill="x", pady=(0, 6))
+        for c_i in range(5):
+            cb_frame.grid_columnconfigure(c_i, weight=1)
         self.cat_vars = {
             "pdf": tk.BooleanVar(value=True),
             "ebook": tk.BooleanVar(value=False),
@@ -3494,32 +3697,34 @@ class ResearchStudioGUI:
             chk.grid(row=idx_cb // 5, column=idx_cb % 5, sticky="w", padx=2, pady=1)
 
         scan_buttons = [
-            ("✅ Scan ONLY Checked Categories Above (All Drives)", "#00695c", self.scan_checked_categories),
-            ("📁 Scan ONLY Checked Categories in Specific Folder...", "#2e7d32", self.scan_checked_in_folder),
-            ("🌐 Scan ALL Connected Drives (Complete Archive)", "#00796b", lambda: self.start_scan(get_all_drives(), SUPPORTED_EXTS)),
+            ("✅ Scan Checked Categories (All Drives)", "#00695c", self.scan_checked_categories),
+            ("📁 Scan Checked Categories in Folder...", "#2e7d32", self.scan_checked_in_folder),
+            ("🌐 Scan ALL Connected Drives (Complete)", "#00796b", lambda: self.start_scan(get_all_drives(), SUPPORTED_EXTS)),
             ("📕 Scan ONLY PDF Books (.pdf)", "#1565c0", lambda: self.start_scan(get_all_drives(), {".pdf": "pdf"})),
-            ("📽️ Scan ONLY Presentations & Word (.pptx, .docx, .txt)", "#d84315", lambda: self.start_scan(get_all_drives(), {k: v for k, v in SUPPORTED_EXTS.items() if v in {"presentation", "word", "spreadsheet", "text"}})),
-            ("📁 Scan All Types in Specific Folder / USB Drive...", "#37474f", self.scan_custom_folder),
+            ("📽️ Scan Presentations & Word (.pptx/.docx)", "#d84315", lambda: self.start_scan(get_all_drives(), {k: v for k, v in SUPPORTED_EXTS.items() if v in {"presentation", "word", "spreadsheet", "text"}})),
+            ("📂 Switch / Load Database Profile (.json)...", "#00838f", self.import_existing_database),
+            ("🆕 Create New Empty Database Profile...", "#37474f", self.create_new_database_profile),
+            ("🗑️ Clear Current Database (Reset Archive)", "#b71c1c", self.clear_current_database),
         ]
 
         for txt, color, cmd in scan_buttons:
-            self._make_button(left_col, txt, color, cmd).pack(fill="x", pady=3)
+            self._make_button(left_col, txt, color, cmd).pack(fill="x", pady=2)
 
         studio_buttons = [
-            ("🚀 Open Visual Library Studio (0 Sec + Reader/Cut Bridge)", "#00897b", self.launch_existing_studio),
-            ("🔄 Rebuild Studio HTML from Database (Update Interface)", "#0277bd", self.rebuild_studio_html),
-            ("📂 Load / Import Existing Database (.json)...", "#00695c", self.import_existing_database),
-            ("⚡ Enable Auto-Start Background Reader Bridge (Windows)", "#3949ab", self.toggle_windows_startup_bridge),
+            ("🚀 Open Visual Library Studio (0 Sec)", "#00897b", self.launch_existing_studio),
+            ("🔄 Rebuild Studio HTML from Active DB", "#0277bd", self.rebuild_studio_html),
             ("🧠 Conceptual Concordance & Knowledge Graph", "#5e35b1", self.run_knowledge_graph_gui),
-            ("🔌 Toggle Auto-Watch Mode for External USB Drives", "#455a64", self.toggle_auto_watch),
-            ("🧹 Quarantine Verified Duplicate Files (True SHA-256)", "#ad1457", self.quarantine_duplicates_gui),
-            ("🔍 Offline Urdu OCR Indexer (Scanned PDF Books)", "#37474f", self.run_ocr_gui),
+            ("🔍 Permanent Urdu & English Scanned OCR", "#00695c", self.run_ocr_gui),
+            ("⚡ Toggle Auto-Start Background Reader Bridge", "#3949ab", self.toggle_windows_startup_bridge),
+            ("🔌 Toggle Auto-Watch for External USB Drives", "#455a64", self.toggle_auto_watch),
+            ("🧹 Quarantine Verified SHA-256 Duplicates", "#ad1457", self.quarantine_duplicates_gui),
+            ("🩹 Clean Missing / Deleted File Entries", "#4e342e", self.clean_missing_files_gui),
         ]
 
         for txt, color, cmd in studio_buttons:
-            self._make_button(right_col, txt, color, cmd).pack(fill="x", pady=3)
+            self._make_button(right_col, txt, color, cmd).pack(fill="x", pady=2)
 
-        # Responsive Live Progress Log Panel
+        # Responsive Live Progress Log Panel (Always visible with live action ticker)
         log_frame = tk.LabelFrame(
             root,
             text=" Live Activity & Progress Log (Keep this window open for Book Reader, Cut, Delete & File Manager Bridge) ",
@@ -3529,16 +3734,28 @@ class ResearchStudioGUI:
             padx=8,
             pady=6,
         )
-        log_frame.grid(row=2, column=0, sticky="nsew", padx=14, pady=(6, 12))
+        log_frame.grid(row=3, column=0, sticky="nsew", padx=14, pady=(4, 10))
+
+        self.live_action_lbl = tk.Label(
+            log_frame,
+            text="⚡ Current Status: Ready",
+            font=(UI_FONT, 9, "bold"),
+            fg="#ffd54f",
+            bg="#13171f",
+            anchor="w",
+        )
+        self.live_action_lbl.pack(fill="x", pady=(0, 4))
 
         self.log_box = scrolledtext.ScrolledText(
             log_frame,
+            height=9,
             bg="#090c10",
             fg="#80cbc4",
             font=(MONO_FONT, 10),
             relief="flat",
         )
         self.log_box.pack(fill="both", expand=True)
+        self.refresh_status_bar()
         self.log("Ready! Select any option above to begin. Book Reader & File Manager Bridge is active on port 8765.")
 
     def _apply_window_icon(self):
@@ -3553,7 +3770,7 @@ class ResearchStudioGUI:
         except Exception:
             pass
 
-    def _make_button(self, parent, text, color, command, padx=10, pady=6):
+    def _make_button(self, parent, text, color, command, padx=10, pady=4):
         """Create a dark-theme button that renders cleanly on Windows, Linux, and macOS Aqua."""
         if sys.platform == "darwin":
             lbl = tk.Label(
@@ -3611,12 +3828,98 @@ class ResearchStudioGUI:
     def _append_log(self, line):
         self.log_box.insert("end", line)
         self.log_box.see("end")
+        if hasattr(self, "live_action_lbl"):
+            self.live_action_lbl.config(text="⚡ " + line.strip())
 
     def refresh_status_bar(self):
         db = load_database()
-        db_status = f"{len(db):,} Indexed Files" if db else "New Database (Ready to Scan)"
+        db_name = Path(DB_FILE).name
+        db_status = f"{len(db):,} Files [{db_name}]" if db else f"Empty [{db_name}]"
         ocr_status = "Ready" if TESSERACT_READY else "Optional"
-        self.status_lbl.config(text=f"Database: {db_status}  |  Urdu OCR: {ocr_status}  |  Data: {DATA_DIR}")
+        self.status_lbl.config(text=f"Active DB: {db_status}  |  Urdu OCR: {ocr_status}  |  Data: {DATA_DIR}")
+        if hasattr(self, "analytics_lbl"):
+            pdfs = sum(1 for v in db.values() if v.get("type") == "pdf")
+            docs = sum(1 for v in db.values() if v.get("type") in {"word", "presentation", "spreadsheet", "text", "ebook"})
+            media = sum(1 for v in db.values() if v.get("type") in {"audio", "video", "image"})
+            total_gb = round(sum(float(v.get("size_mb") or 0) for v in db.values()) / 1024.0, 2)
+            self.analytics_lbl.config(
+                text=f"📊 Library Breakdown:  📕 PDFs: {pdfs:,}  |  📘 Docs/PPT: {docs:,}  |  🎬 Media: {media:,}  |  💾 Total Size: {total_gb} GB"
+            )
+
+    def quick_search_in_studio(self):
+        q = (self.quick_search_entry.get() or "").strip()
+        if not HTML_OUTPUT.is_file():
+            messagebox.showinfo("Not Built Yet", "Studio HTML not found. Click 'Rebuild Studio HTML' or run a scan first.")
+            return
+        uri = path_to_file_uri(HTML_OUTPUT)
+        if q:
+            uri += "?q=" + urllib.parse.quote(q)
+        webbrowser.open(uri)
+        self.log(f"Opened Library Studio{f' searching for: {q}' if q else ''}.")
+
+    def create_new_database_profile(self):
+        if self.is_busy:
+            messagebox.showinfo("Busy", "Another operation is currently in progress. Please wait.")
+            return
+        new_path = filedialog.asksaveasfilename(
+            title="Create New Empty Database Profile (.json)",
+            initialdir=str(DATA_DIR),
+            initialfile="custom_library.json",
+            defaultextension=".json",
+            filetypes=[("JSON Database", "*.json")],
+        )
+        if not new_path:
+            return
+        set_active_db_file(Path(new_path))
+        save_database({})
+        generate_html_interface({})
+        self.refresh_status_bar()
+        self.log(f"Created and switched to new empty database: {DB_FILE}")
+        messagebox.showinfo("New Database Ready", f"Switched to new empty database:\n{DB_FILE}\n\nYou can now scan any folder or drive into this clean profile!")
+
+    def clear_current_database(self):
+        if self.is_busy:
+            messagebox.showinfo("Busy", "Another operation is currently in progress. Please wait.")
+            return
+        db = load_database()
+        if not messagebox.askyesno(
+            "Clear Active Database",
+            f"Are you sure you want to clear all {len(db):,} indexed entries from:\n{DB_FILE}\n\n"
+            "(Your actual PDF/book files on disk will NOT be touched—only the index list is cleared.)",
+        ):
+            return
+        save_database({})
+        generate_html_interface({})
+        self.refresh_status_bar()
+        self.log(f"Cleared active database: {DB_FILE}")
+        messagebox.showinfo("Database Cleared", "Active database is now empty and ready for fresh scanning or import.")
+
+    def clean_missing_files_gui(self):
+        if self.is_busy:
+            return
+        db = load_database()
+        if not db:
+            messagebox.showwarning("No Database", "Active database is empty.")
+            return
+        self.is_busy = True
+
+        def _clean_worker():
+            try:
+                online_roots = get_all_drives()
+                removed = 0
+                for p in list(db.keys()):
+                    if is_path_online(p, online_roots) and not os.path.exists(p):
+                        db.pop(p, None)
+                        removed += 1
+                if removed > 0:
+                    save_database(db)
+                    generate_html_interface(db)
+                    self.root.after(0, self.refresh_status_bar)
+                self.log(f"Cleaned {removed:,} missing/deleted file entries from database.")
+            finally:
+                self.is_busy = False
+
+        threading.Thread(target=_clean_worker, daemon=True).start()
 
     def start_scan(self, paths, allowed_exts):
         if self.is_busy:
@@ -3779,15 +4082,10 @@ class ResearchStudioGUI:
                 if not isinstance(data, dict) or len(data) == 0:
                     self.root.after(0, lambda: messagebox.showerror("Invalid Database", "The selected JSON file is empty or not a valid library database."))
                     return
-                if Path(selected).resolve() != Path(DB_FILE).resolve():
-                    DATA_DIR.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(selected, DB_FILE)
+                set_active_db_file(Path(selected))
                 count = len(data)
-                ocr_status = "Ready" if TESSERACT_READY else "Optional"
-                self.root.after(0, lambda: self.status_lbl.config(
-                    text=f"Database: {count:,} Indexed Files  |  Urdu OCR: {ocr_status}  |  Data: {DATA_DIR}"
-                ))
-                self.log(f"Loaded {count:,} indexed files. Rebuilding Studio HTML...")
+                self.root.after(0, self.refresh_status_bar)
+                self.log(f"Switched active database to {Path(selected).name} ({count:,} indexed files). Building Studio HTML...")
                 generate_html_interface(data)
                 data.clear()
                 self.log("Studio HTML ready! Opening in browser...")
