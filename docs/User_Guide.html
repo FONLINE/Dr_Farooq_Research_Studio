@@ -578,8 +578,8 @@
         </div>
         <div class="feat-box blue">
             <div class="feat-icon">📚</div>
-            <h4>Interactive Bibliography (Search, Copy &amp; Word)</h4>
-            <p>Generate alphabetical bibliographies separating <strong>Urdu (الف–ی)</strong> and <strong>English (A–Z)</strong> with live search &amp; yellow highlighting, folder paths, <strong>Copy Visible</strong>, and <strong>Download Word (.doc)</strong>.</p>
+            <h4>Dynamic Bibliography &amp; Publication Print</h4>
+            <p>Generate alphabetical bibliographies separating <strong>Urdu (الف–ی)</strong> and <strong>English (A–Z)</strong> with multi-word live search &amp; highlighting, language/sort filters, editable print heading, toggles for <strong>Metadata / Paths / Tags &amp; Notes / Print Highlights</strong>, <strong>Copy Visible</strong>, and <strong>Download Word (.doc)</strong>.</p>
         </div>
         <div class="feat-box gold">
             <div class="feat-icon">🧠</div>
@@ -609,29 +609,34 @@
             </thead>
             <tbody>
                 <tr>
+                    <td><strong>💾 Auto-Discovery Banner &amp; 🔍 Find DBs on PC</strong></td>
+                    <td class="lang-en">Automatically detects existing <code>.json</code> databases in Studio &amp; user folders on startup (or across connected drives via <strong>Find DBs on PC</strong>) with a one-click picker to load or switch profiles.</td>
+                    <td class="ur-cell lang-ur">اسٹارٹ اپ پر خودکار (یا <strong>Find DBs on PC</strong> کے ذریعے) موجود پرانے ڈیٹا بیس تلاش کر کے ایک کلک میں لوڈ کرنے کی سہولت فراہم کرتا ہے</td>
+                </tr>
+                <tr>
+                    <td><strong>📂 Switch / Load Database Profile (.json)</strong></td>
+                    <td class="lang-en">Pinned at #1 in Section 1; validates and switches immediately to any existing <code>.json</code> database profile without copying large files, co-locating the HTML output right beside it.</td>
+                    <td class="ur-cell lang-ur">پہلے نمبر پر موجود؛ کسی بھی فولڈر یا یو ایس بی میں محفوظ پرانے ڈیٹا بیس پروفائل پر بغیر کسی تاخیر کے فوری منتقل ہوتا ہے</td>
+                </tr>
+                <tr>
                     <td><strong>📊 Live Analytics &amp; 🔍 Quick Search</strong></td>
                     <td class="lang-en">Displays live counts of PDFs, Docs/PPT, Media, and total GB, plus an instant search bar that opens the browser studio directly to your query.</td>
                     <td class="ur-cell lang-ur">کتب خانے کی کل تعداد و سائز دکھاتا ہے اور ڈیش بورڈ سے براہِ راست کتاب تلاش کر کے براؤزر میں کھولتا ہے</td>
                 </tr>
                 <tr>
-                    <td><strong>☑️ Custom Category Checkboxes</strong></td>
-                    <td class="lang-en">Tick any combination of file types (<code>PDF</code>, <code>E-Books</code>, <code>Word</code>, <code>PPT</code>, <code>Excel</code>, <code>Text</code>, <code>Audio</code>, <code>Video</code>, <code>Images</code>, <code>ZIP</code>) to scan only what you need.</td>
-                    <td class="ur-cell lang-ur">اپنی مرضی کی فائل اقسام (مثلاً صرف PDF) پر ٹِک لگا کر تیزی سے اسکیننگ کریں</td>
+                    <td><strong>☑️ Custom Category Checkboxes &amp; Presets</strong></td>
+                    <td class="lang-en">Tick any combination of file types (<code>PDF</code>, <code>E-Books</code>, <code>Word</code>, <code>PPT</code>, <code>Excel</code>, <code>Text</code>, <code>Audio</code>, <code>Video</code>, <code>Images</code>, <code>ZIP</code>) or click <strong>Select All / PDF Only</strong> presets to scan only what you need.</td>
+                    <td class="ur-cell lang-ur">اپنی مرضی کی فائل اقسام (مثلاً صرف PDF) پر ٹِک لگا کر یا فوری پری سیٹ کے ذریعے تیزی سے اسکیننگ کریں</td>
                 </tr>
                 <tr>
                     <td><strong>✅ Scan Checked Categories (Drives / Folder)</strong></td>
-                    <td class="lang-en">Scans all connected drives or a chosen folder strictly for the file categories checked above.</td>
-                    <td class="ur-cell lang-ur">تمام ڈرائیوز یا کسی مخصوص فولڈر میں صرف اوپر منتخب کردہ چیک باکسز والی فائلیں تلاش کرتا ہے</td>
+                    <td class="lang-en">Runs fast parallel <code>os.scandir</code> indexing with a live progress bar, speed readout (<code>files/s</code>), and <strong>⏹ Stop Scan</strong> button for safe cancellation.</td>
+                    <td class="ur-cell lang-ur">لائیو پروگریس بار، رفتار اور <strong>Stop Scan</strong> بٹن کے ساتھ تمام ڈرائیوز یا مخصوص فولڈر میں منتخب فائلیں تیزی سے شامل کرتا ہے</td>
                 </tr>
                 <tr>
                     <td><strong>🌐 Scan ALL / 📕 ONLY PDF / 📽️ Docs</strong></td>
                     <td class="lang-en">One-click preset scanners for complete multi-format indexing, PDF-only books, or Presentations &amp; Word documents.</td>
                     <td class="ur-cell lang-ur">مکمل آرکائیو، صرف پی ڈی ایف کتب، یا پریزنٹیشنز و ورڈ فائلوں کے لیے فوری اسکین بٹن</td>
-                </tr>
-                <tr>
-                    <td><strong>📂 Switch / Load Database Profile (.json)</strong></td>
-                    <td class="lang-en">Switches immediately to any existing <code>.json</code> database profile without copying large files, co-locating the HTML output right beside it.</td>
-                    <td class="ur-cell lang-ur">کسی بھی فولڈر یا یو ایس بی میں محفوظ پرانے ڈیٹا بیس پروفائل پر بغیر کسی تاخیر کے فوری منتقل ہوتا ہے</td>
                 </tr>
                 <tr>
                     <td><strong>🆕 Create New / 🗑️ Clear Current Database</strong></td>
@@ -676,17 +681,17 @@
         <div class="dual-grid">
             <div class="lang-en">
                 <ul style="margin:0; padding-left:20px; color:var(--muted);">
-                    <li><strong style="color:var(--text);">100% Local &amp; Offline:</strong> No files, titles, or notes ever leave your computer.</li>
-                    <li><strong style="color:var(--text);">Token-Protected Local Bridge:</strong> The background bridge on port <code>8765</code> requires a unique secret token (<code>.studio_bridge_token</code>) and blocks external websites from accessing your files.</li>
-                    <li><strong style="color:var(--text);">Multi-Threaded PDF Cache:</strong> Open PDFs and rendered pages are cached in memory for smooth, lag-free flipping.</li>
+                    <li><strong style="color:var(--text);">100% Local &amp; Offline:</strong> No files, titles, or notes ever leave your computer (optional Urdu OCR language data is downloaded only when you explicitly launch OCR without a local copy).</li>
+                    <li><strong style="color:var(--text);">Hardened Local Bridge &amp; DB Allowlist:</strong> Port <code>8765</code> accepts tokens strictly via the <code>X-Studio-Token</code> header (<code>.studio_bridge_token</code>), validates <code>Origin</code>, and restricts file read/move/delete/note actions strictly to files indexed in your active database.</li>
+                    <li><strong style="color:var(--text);">Offline CSP &amp; Parallel Indexing:</strong> Generated HTML libraries, bibliographies, and dossiers enforce offline <code>Content-Security-Policy</code> headers, while fast <code>os.scandir</code> + multi-threaded workers accelerate large scans.</li>
                     <li><strong style="color:var(--text);">Crash-Safe Atomic Saves:</strong> Database updates write to a temporary file first before replacing, protecting your archive from power-loss corruption.</li>
                 </ul>
             </div>
             <div class="urdu-block lang-ur">
                 <ul style="margin:0; padding-right:22px;">
                     <li><strong>مکمل آف لائن اور محفوظ:</strong> آپ کی کوئی کتاب، فائل یا نوٹ کبھی انٹرنیٹ پر نہیں جاتا۔</li>
-                    <li><strong>ٹوکن پروٹیکٹڈ لوکل برج:</strong> پورٹ <code>8765</code> خفیہ ٹوکن (<code>.studio_bridge_token</code>) کے بغیر کسی بیرونی ویب سائٹ کو رسائی نہیں دیتا۔</li>
-                    <li><strong>تیز رفتار کیشنگ:</strong> کھلی ہوئی پی ڈی ایف کتب اور صفحات میموری میں محفوظ رہتے ہیں تاکہ ورق پلٹنا فوری ہو۔</li>
+                    <li><strong>محفوظ لوکل برج اور ڈیٹا بیس اجازت نامہ:</strong> پورٹ <code>8765</code> صرف <code>X-Studio-Token</code> ہیڈر اور مقامی ماخذ کی تصدیق کے بعد صرف فعال ڈیٹا بیس میں موجود فائلوں تک رسائی دیتا ہے۔</li>
+                    <li><strong>آف لائن CSP اور تیز متوازی اسکیننگ:</strong> تیار کردہ HTML صفحات سخت آف لائن سیکیورٹی پالیسی کے تحت چلتے ہیں اور جدید <code>os.scandir</code> انجن اسکیننگ کو نہایت تیز بناتا ہے۔</li>
                     <li><strong>محفوظ ڈیٹا بیس سیو:</strong> بجلی جانے کی صورت میں بھی آپ کا ڈیٹا بیس خراب ہونے سے محفوظ رہتا ہے۔</li>
                 </ul>
             </div>
@@ -713,7 +718,7 @@
     <details class="faq-item">
         <summary>How do I run Conceptual Concordance or search inside a long Bibliography?</summary>
         <div class="faq-body">
-            Click <strong>🧠 Concordance</strong> right inside the browser toolbar (next to <strong>📚 Bibliography</strong>) to enter Urdu or English terms, optionally enable live OCR on unindexed scanned pages, and export citations to MS Word. Inside the Bibliography window, use the top search bar to filter and highlight matching titles, authors, or folders in yellow.
+            Click <strong>🧠 Concordance</strong> right inside the browser toolbar (next to <strong>📚 Bibliography</strong>) to enter Urdu or English terms, optionally enable live OCR on unindexed scanned pages, and export citations to MS Word. Inside the Bibliography window, use the live search box (supports multi-word Urdu &amp; English queries with yellow highlights), switch language or sort order, customize the print heading, and toggle <strong>Metadata</strong>, <strong>File Paths</strong>, <strong>Tags &amp; Notes</strong>, or <strong>Print Highlights</strong> before clicking <strong>🖨️ Print / Save PDF</strong>.
         </div>
     </details>
     <details class="faq-item">
