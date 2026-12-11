@@ -6,6 +6,7 @@ import faulthandler
 import functools
 import hashlib
 import hmac
+import html
 import http.server
 import io
 import json
@@ -142,10 +143,46 @@ def get_html_output_path() -> Path:
     return get_active_output_dir() / "My_Ultimate_Library.html"
 
 
+STUDIO_HTML_VERSION = "2.5.0"
+
+
+def get_studio_html_marker() -> str:
+    return f'<meta name="studio-html-version" content="{STUDIO_HTML_VERSION}">'
+
+
+def is_html_interface_stale(html_path=None, db_path=None) -> bool:
+    """Return True when an active database exists and its HTML interface is missing or out of sync."""
+    hp = Path(html_path) if html_path is not None else Path(HTML_OUTPUT)
+    dp = Path(db_path) if db_path is not None else Path(DB_FILE)
+    if not dp.is_file():
+        return False
+    if not hp.is_file() or not (hp.parent / "library_data_1.js").is_file():
+        return True
+    try:
+        if dp.stat().st_mtime > hp.stat().st_mtime:
+            return True
+        with hp.open("r", encoding="utf-8", errors="ignore") as f:
+            head_txt = f.read(4096)
+        if get_studio_html_marker() not in head_txt:
+            return True
+        sig_match = re.search(r'<meta name="studio-db-sig" content="([^"]*)">', head_txt)
+        if dp == Path(DB_FILE):
+            expected_sig = f"{dp.name}::{DB_INDEX.get_stats()['total']}"
+            if not sig_match or html.unescape(sig_match.group(1)) != expected_sig:
+                return True
+    except OSError:
+        return True
+    return False
+
+
 def set_active_db_file(new_path: Path):
     global DB_FILE, HTML_OUTPUT
     DB_FILE = Path(new_path).resolve()
     HTML_OUTPUT = get_html_output_path()
+    try:
+        DB_INDEX.invalidate()
+    except NameError:
+        pass
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         ACTIVE_DB_CFG.write_text(str(DB_FILE), encoding="utf-8")
@@ -218,13 +255,24 @@ def inspect_database_file(filepath: Path) -> dict | None:
         return None
 
 
-def _scan_json_candidates_shallow(base_dir: Path, max_depth: int, skip_lower: set[str], out_paths: list[Path]) -> None:
-    """Walk base_dir up to max_depth looking for likely Research Studio .json database files."""
+def _scan_json_candidates_shallow(
+    base_dir: Path,
+    max_depth: int,
+    skip_lower: set[str],
+    out_paths: list[Path],
+    max_dirs: int = 500,
+    deadline: float | None = None,
+) -> None:
+    """Walk base_dir up to max_depth/max_dirs looking for likely Research Studio .json database files."""
     if not base_dir.is_dir():
         return
     stack: list[tuple[Path, int]] = [(base_dir, 0)]
+    visited_dirs = 0
     while stack:
+        if visited_dirs >= max_dirs or (deadline is not None and time.monotonic() >= deadline):
+            break
         cur_dir, depth = stack.pop()
+        visited_dirs += 1
         in_studio_dir = cur_dir.name.lower() in {"studio_data", "drfarooqresearchstudio"}
         try:
             with os.scandir(cur_dir) as it:
@@ -285,12 +333,22 @@ def discover_existing_databases(extra_roots=None, deep: bool = False) -> list[di
             continue
 
     home = Path.home()
+    quick_deadline = None if deep else (time.monotonic() + 1.2)
     for sub in ("Desktop", "Documents", "Downloads"):
-        _scan_json_candidates_shallow(home / sub, max_depth=2, skip_lower=SKIP_DIRS_LOWER, out_paths=candidates)
+        _scan_json_candidates_shallow(
+            home / sub,
+            max_depth=2,
+            skip_lower=SKIP_DIRS_LOWER,
+            out_paths=candidates,
+            max_dirs=120 if not deep else 600,
+            deadline=quick_deadline,
+        )
 
     if deep:
         for drv in get_all_drives():
-            _scan_json_candidates_shallow(Path(drv), max_depth=3, skip_lower=SKIP_DIRS_LOWER, out_paths=candidates)
+            _scan_json_candidates_shallow(
+                Path(drv), max_depth=3, skip_lower=SKIP_DIRS_LOWER, out_paths=candidates, max_dirs=800
+            )
 
     seen: set[str] = set()
     results: list[dict] = []
@@ -313,9 +371,10 @@ def discover_existing_databases(extra_roots=None, deep: bool = False) -> list[di
 MAX_RENDER_MB = 150
 CHUNK_SIZE = 8000
 LOCAL_PORT = 8765
-MAX_BRIDGE_BODY_BYTES = 65536
+MAX_BRIDGE_BODY_BYTES = 262144
 BRIDGE_TOKEN_FILE = DATA_DIR / ".studio_bridge_token"
 DB_LOCK = threading.Lock()
+HTML_BUILD_LOCK = threading.Lock()
 OCR_LOCK = threading.Lock()
 MAIN_TK_ROOT = None
 
@@ -345,14 +404,153 @@ BRIDGE_TOKEN = get_or_create_bridge_token()
 MUPDF_LOCK = threading.Lock()
 
 
+class DatabaseIndexCache:
+    """Thread-safe O(1) in-memory key & stats index for the active library database.
+
+    Prevents repeated multi-hundred-MB JSON parsing on bridge requests and GUI refreshes
+    while immediately discarding heavy thumbnail/snippet payloads from RAM.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sig = None
+        self._exact_keys = set()
+        self._norm_map = {}
+        self._stats = {"total": 0, "pdfs": 0, "docs": 0, "media": 0, "total_gb": 0.0}
+
+    @staticmethod
+    def _file_sig(target: Path):
+        try:
+            resolved = target.resolve()
+            st = resolved.stat()
+            return (os.path.normcase(str(resolved)), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _build_index(db: dict):
+        exact = set()
+        norm_map = {}
+        pdfs = 0
+        docs = 0
+        media = 0
+        total_mb = 0.0
+        if isinstance(db, dict):
+            for key, val in db.items():
+                exact.add(key)
+                norm_map[os.path.normcase(os.path.normpath(str(key)))] = key
+                if isinstance(val, dict):
+                    ftype = val.get("type")
+                    if ftype == "pdf":
+                        pdfs += 1
+                    elif ftype in {"word", "presentation", "spreadsheet", "text", "ebook"}:
+                        docs += 1
+                    elif ftype in {"audio", "video", "image"}:
+                        media += 1
+                    try:
+                        total_mb += float(val.get("size_mb") or 0)
+                    except (TypeError, ValueError):
+                        pass
+        stats = {
+            "total": len(exact),
+            "pdfs": pdfs,
+            "docs": docs,
+            "media": media,
+            "total_gb": round(total_mb / 1024.0, 2),
+        }
+        return exact, norm_map, stats
+
+    def invalidate(self):
+        with self._lock:
+            self._sig = None
+            self._exact_keys = set()
+            self._norm_map = {}
+            self._stats = {"total": 0, "pdfs": 0, "docs": 0, "media": 0, "total_gb": 0.0}
+
+    def update_from_dict(self, db: dict, filepath=None):
+        target = Path(filepath) if filepath is not None else Path(DB_FILE)
+        sig = self._file_sig(target)
+        exact, norm_map, stats = self._build_index(db)
+        with self._lock:
+            self._sig = sig
+            self._exact_keys = exact
+            self._norm_map = norm_map
+            self._stats = stats
+
+    def _ensure_fresh(self, filepath=None):
+        target = Path(filepath) if filepath is not None else Path(DB_FILE)
+        sig = self._file_sig(target)
+        with self._lock:
+            if sig is not None and self._sig == sig:
+                return
+        with DB_LOCK:
+            sig2 = self._file_sig(target)
+            with self._lock:
+                if sig2 is not None and self._sig == sig2:
+                    return
+            if sig2 is not None and target.is_file():
+                try:
+                    with target.open("r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception:
+                    data = {}
+            else:
+                data = {}
+            exact, norm_map, stats = self._build_index(data)
+            if isinstance(data, dict):
+                data.clear()
+            with self._lock:
+                self._sig = sig2
+                self._exact_keys = exact
+                self._norm_map = norm_map
+                self._stats = stats
+
+    def find_key(self, target_path: str, filepath=None) -> str | None:
+        if not target_path:
+            return None
+        self._ensure_fresh(filepath)
+        norm_q = os.path.normcase(os.path.normpath(str(target_path)))
+        with self._lock:
+            if target_path in self._exact_keys:
+                return target_path
+            hit = self._norm_map.get(norm_q)
+            if hit is not None:
+                return hit
+            try:
+                real_q = os.path.normcase(os.path.realpath(str(target_path)))
+                if real_q != norm_q:
+                    return self._norm_map.get(real_q)
+            except Exception:
+                pass
+            return None
+
+    def get_stats(self, filepath=None) -> dict:
+        self._ensure_fresh(filepath)
+        with self._lock:
+            return dict(self._stats)
+
+    def get_cached_stats_nowait(self, filepath=None) -> dict | None:
+        target = Path(filepath) if filepath is not None else Path(DB_FILE)
+        sig = self._file_sig(target)
+        with self._lock:
+            if sig is not None and self._sig == sig:
+                return dict(self._stats)
+            if sig is None and not target.exists():
+                return {"total": 0, "pdfs": 0, "docs": 0, "media": 0, "total_gb": 0.0}
+            return None
+
+
+DB_INDEX = DatabaseIndexCache()
+
+
 class PDFPageCache:
     """Thread-safe LRU cache for open PyMuPDF documents and rendered JPEG pages."""
 
-    def __init__(self, max_docs=3, max_pages=36):
+    def __init__(self, max_docs=6, max_pages=64):
         self.max_docs = max_docs
         self.max_pages = max_pages
         self._docs = OrderedDict()   # path -> (mtime, doc)
-        self._pages = OrderedDict()  # (path, mtime, p_idx, scale) -> (total_pages, b64)
+        self._pages = OrderedDict()  # (path, mtime, p_idx, scale, max_dim) -> (total_pages, b64)
 
     def _get_doc(self, path, mtime):
         entry = self._docs.get(path)
@@ -378,28 +576,37 @@ class PDFPageCache:
                 pass
         return doc
 
-    def render_page(self, path, page_num, scale=1.6, jpg_quality=82):
-        with MUPDF_LOCK:
+    def render_page(self, path, page_num, scale=1.6, jpg_quality=80, max_dim=1800):
+        try:
             mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0.0
+
+        with MUPDF_LOCK:
             doc = self._get_doc(path, mtime)
             total_pages = len(doc)
             if total_pages == 0:
                 raise ValueError("PDF has 0 pages.")
             p_idx = max(0, min(total_pages - 1, page_num - 1))
-            cache_key = (path, mtime, p_idx, scale)
+            cache_key = (path, mtime, p_idx, scale, max_dim)
             if cache_key in self._pages:
                 self._pages.move_to_end(cache_key)
                 t_pages, img_b64 = self._pages[cache_key]
                 return p_idx + 1, t_pages, img_b64
 
-            pix = doc[p_idx].get_pixmap(matrix=pymupdf.Matrix(scale, scale))
-            img_b64 = base64.b64encode(pix.tobytes("jpeg", jpg_quality=jpg_quality)).decode("utf-8")
+            page = doc[p_idx]
+            rect = page.rect
+            longest = max(float(rect.width), float(rect.height), 1.0)
+            eff_scale = max(0.2, min(float(scale), float(max_dim) / longest))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(eff_scale, eff_scale), alpha=False)
+            jpg_bytes = pix.tobytes("jpeg", jpg_quality=jpg_quality)
 
+        img_b64 = base64.b64encode(jpg_bytes).decode("utf-8")
+        with MUPDF_LOCK:
             self._pages[cache_key] = (total_pages, img_b64)
             self._pages.move_to_end(cache_key)
             while len(self._pages) > self.max_pages:
                 self._pages.popitem(last=False)
-
             return p_idx + 1, total_pages, img_b64
 
     def invalidate_path(self, path):
@@ -864,20 +1071,26 @@ def extract_media_metadata(filepath, ftype, size_mb):
 
 def load_database(filepath=None):
     target = Path(filepath) if filepath is not None else Path(DB_FILE)
-    lock = OCR_LOCK if target == Path(OCR_CACHE_FILE) else DB_LOCK
+    is_ocr = target == Path(OCR_CACHE_FILE)
+    lock = OCR_LOCK if is_ocr else DB_LOCK
     with lock:
         if target.is_file():
             try:
                 with target.open("r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
             except Exception:
-                return {}
-        return {}
+                data = {}
+        else:
+            data = {}
+    if not is_ocr and (filepath is None or target == Path(DB_FILE)):
+        DB_INDEX.update_from_dict(data, target)
+    return data
 
 
 def save_database(db, filepath=None):
     target = Path(filepath) if filepath is not None else Path(DB_FILE)
-    lock = OCR_LOCK if target == Path(OCR_CACHE_FILE) else DB_LOCK
+    is_ocr = target == Path(OCR_CACHE_FILE)
+    lock = OCR_LOCK if is_ocr else DB_LOCK
     tmp_path = Path(f"{target}.tmp.{os.getpid()}.{threading.get_ident()}")
     with lock:
         try:
@@ -892,6 +1105,8 @@ def save_database(db, filepath=None):
                 except Exception:
                     pass
             raise
+    if not is_ocr and (filepath is None or target == Path(DB_FILE)):
+        DB_INDEX.update_from_dict(db, target)
 
 
 
@@ -1317,6 +1532,1216 @@ BIB_VIEWER_SCRIPT = r"""
 })();
 """
 
+DOSSIER_VIEWER_STYLE = r"""
+    * { box-sizing: border-box; }
+    body { font-family: 'Segoe UI', Tahoma, 'Jameel Noori Nastaleeq', sans-serif; background: #0d1015; color: #e4e6eb; margin: 0; padding: 20px; }
+    .header { background: linear-gradient(145deg, #161b22, #121720); border: 1px solid #30363d; border-radius: 14px; padding: 20px; text-align: center; margin-bottom: 18px; box-shadow: 0 8px 28px rgba(0,0,0,0.45); }
+    h1 { margin: 0 0 6px 0; color: #58a6ff; font-size: 24px; }
+    .gift { color: #ffd54f; font-size: 14.5px; margin-bottom: 10px; }
+    .kpi-bar { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 12px 0; }
+    .kpi-pill { background: #0d1117; border: 1px solid #2b3340; color: #cfd8dc; padding: 5px 12px; border-radius: 999px; font-size: 12.5px; }
+    .kpi-pill strong { color: #80cbc4; }
+    .header-actions { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+    .action-btn { border: none; color: #fff; padding: 8px 16px; border-radius: 20px; font-weight: bold; cursor: pointer; font-size: 13px; transition: transform 0.14s ease, filter 0.14s ease; font-family: inherit; }
+    .action-btn:hover { transform: translateY(-1px); filter: brightness(1.1); }
+    .layout { display: grid; grid-template-columns: minmax(340px, 1.05fr) minmax(380px, 1.35fr); gap: 18px; align-items: start; }
+    @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } }
+    .panel { background: #161b22; border: 1px solid #30363d; border-radius: 14px; padding: 18px; position: relative; }
+    .panel-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid #21262d; padding-bottom: 10px; margin-bottom: 12px; }
+    h2 { margin: 0; color: #4db6ac; font-size: 18px; }
+    .mini-btn { background: #21262d; color: #cfd8dc; border: 1px solid #30363d; border-radius: 14px; padding: 4px 10px; font-size: 12px; cursor: pointer; font-family: inherit; }
+    .mini-btn:hover { background: #2d3440; color: #fff; border-color: #4db6ac; }
+    .graph-stage { position: relative; width: 100%; }
+    canvas#graphCanvas { width: 100%; height: 420px; display: block; background: radial-gradient(circle at 50% 45%, #111824 0%, #090c10 100%); border-radius: 12px; border: 1px solid #262e3a; cursor: default; touch-action: none; }
+    .graph-hint { font-size: 12px; color: #90a4ae; margin-top: 8px; line-height: 1.5; }
+    .graph-tooltip { position: absolute; pointer-events: none; background: rgba(13, 17, 23, 0.96); color: #e4e6eb; border: 1px solid #58a6ff; border-radius: 10px; padding: 8px 12px; font-size: 12.5px; line-height: 1.5; max-width: 270px; z-index: 30; box-shadow: 0 8px 24px rgba(0,0,0,0.65); display: none; direction: auto; }
+    .concept-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+    .concept-chip { display: inline-flex; align-items: center; gap: 6px; background: #0d1117; color: #e0f2f1; border: 1px solid #2d3746; padding: 5px 12px; border-radius: 999px; font-size: 12.5px; cursor: pointer; transition: all 0.15s ease; }
+    .concept-chip:hover { border-color: #80cbc4; transform: translateY(-1px); }
+    .concept-chip.active { background: #00695c; border-color: #80cbc4; color: #fff; font-weight: bold; }
+    .chip-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .filter-bar { display: flex; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
+    input, select { background: #0d1117; border: 1px solid #30363d; color: #fff; padding: 8px 14px; border-radius: 20px; font-family: inherit; font-size: 13.5px; outline: none; }
+    input:focus, select:focus { border-color: #4db6ac; }
+    .active-filter-bar { display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; background: rgba(255, 213, 79, 0.1); border: 1px solid rgba(255, 213, 79, 0.45); color: #ffe082; padding: 7px 12px; border-radius: 10px; margin-bottom: 12px; font-size: 13px; }
+    .active-filter-bar.open { display: flex; }
+    .card { background: #0d1117; border: 1px solid #21262d; border-left: 4px solid #58a6ff; border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+    .card-meta { font-size: 12.5px; color: #8b949e; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .term-tag { display: inline-block; background: #1f6feb; color: #fff; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: bold; margin-right: 6px; }
+    .mode-tag { display: inline-block; background: #21262d; color: #90a4ae; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid #30363d; }
+    .snippet { font-size: 15.5px; line-height: 1.85; color: #d5dce4; direction: auto; }
+    mark.term-hit { background: #ffd54f; color: #111; padding: 0 4px; border-radius: 3px; font-weight: bold; }
+    a.open-link { color: #58a6ff; text-decoration: none; font-weight: bold; white-space: nowrap; }
+    a.open-link:hover { text-decoration: underline; }
+    @media print {
+        body { background: #fff !important; color: #111 !important; padding: 0 !important; }
+        .header, .panel { background: #fff !important; color: #111 !important; border: 1px solid #ccc !important; box-shadow: none !important; }
+        .layout { grid-template-columns: 1fr !important; }
+        .header-actions, .filter-bar, .mini-btn, .graph-hint, .graph-tooltip { display: none !important; }
+        h1, h2 { color: #000 !important; }
+        .gift, .kpi-pill, .card-meta { color: #333 !important; border-color: #bbb !important; }
+        .card { background: #fff !important; border: 1px solid #ccc !important; border-left: 4px solid #333 !important; break-inside: avoid; }
+        .snippet { color: #000 !important; }
+        canvas#graphCanvas { background: #fff !important; border: 1px solid #999 !important; height: 340px !important; }
+        a.open-link { color: #000 !important; }
+    }
+"""
+
+DOSSIER_VIEWER_SCRIPT = r"""
+(function () {
+    const DATA = window.DOSSIER_DATA || {};
+    const GRAPH_DATA = DATA.graph || { nodes: [], edges: [] };
+    const CITATIONS = Array.isArray(DATA.citations) ? DATA.citations : [];
+    const META = DATA.meta || {};
+    const PALETTE = ["#4db6ac", "#58a6ff", "#ffb74d", "#ce93d8", "#f06292", "#81c784", "#64b5f6", "#ffd54f"];
+
+    let nodePositions = [];
+    let edgeSegments = [];
+    let activeNode = null;
+    let activeEdge = null;
+    let hoveredNodeId = null;
+    let hoveredEdgeKey = null;
+    let dragState = null;
+
+    function esc(s) {
+        return String(s || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
+    function escapeRegex(s) {
+        return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function safeFileHref(u) {
+        const s = String(u || "").trim();
+        const low = s.toLowerCase();
+        if (low.startsWith("file://") || low.startsWith("https://") || low.startsWith("http://")) {
+            return esc(s);
+        }
+        return "#";
+    }
+
+    function edgeKey(a, b) {
+        return a <= b ? (a + "\u0000" + b) : (b + "\u0000" + a);
+    }
+
+    function copyTextSafe(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+        }
+        return fallbackCopy(text);
+    }
+
+    function fallbackCopy(text) {
+        return new Promise((resolve, reject) => {
+            try {
+                const ta = document.createElement("textarea");
+                ta.value = text;
+                ta.style.position = "fixed";
+                ta.style.opacity = "0";
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                const ok = document.execCommand("copy");
+                document.body.removeChild(ta);
+                if (ok) resolve(); else reject(new Error("Copy failed"));
+            } catch (e) {
+                reject(e);
+            }
+        });
+    }
+
+    function computeSharedPathsForEdge(edge) {
+        const sharedPaths = new Set();
+        if (edge && Array.isArray(edge.books) && edge.books.length > 0) {
+            edge.books.forEach(b => {
+                if (b && b.path) sharedPaths.add(String(b.path));
+            });
+            return sharedPaths;
+        }
+        const pathsA = new Set();
+        const pathsB = new Set();
+        CITATIONS.forEach(c => {
+            const key = c.path || c.title || "";
+            if (!key) return;
+            if (c.term === edge.source) pathsA.add(key);
+            if (c.term === edge.target) pathsB.add(key);
+        });
+        pathsA.forEach(k => {
+            if (pathsB.has(k)) sharedPaths.add(k);
+        });
+        return sharedPaths;
+    }
+
+    function getVisibleDossierCitations() {
+        const selEl = document.getElementById("termSelect");
+        const filterEl = document.getElementById("localFilter");
+        const termVal = selEl ? selEl.value : "all";
+        const q = filterEl ? String(filterEl.value || "").toLowerCase().trim() : "";
+
+        let sharedPaths = null;
+        if (activeEdge) {
+            sharedPaths = computeSharedPathsForEdge(activeEdge);
+        }
+
+        return CITATIONS.filter(c => {
+            if (activeEdge) {
+                const matchTerm = (c.term === activeEdge.source || c.term === activeEdge.target);
+                const docKey = c.path || c.title || "";
+                if (!matchTerm || !sharedPaths.has(docKey)) return false;
+            } else if (activeNode) {
+                if (c.term !== activeNode) return false;
+            } else if (termVal && termVal !== "all") {
+                if (c.term !== termVal) return false;
+            }
+            if (q) {
+                const hay = `${c.term || ""} ${c.title || ""} ${c.folder || ""} ${c.page || ""} ${c.snippet || ""}`.toLowerCase();
+                if (!hay.includes(q)) return false;
+            }
+            return true;
+        });
+    }
+
+    function highlightSnippet(rawSnippet, primaryTerm) {
+        const terms = (GRAPH_DATA.nodes || []).map(n => n.id).filter(Boolean);
+        if (primaryTerm && !terms.includes(primaryTerm)) terms.push(primaryTerm);
+        const escapedTerms = [...new Set(terms.map(t => esc(t)).filter(Boolean))].sort((a, b) => b.length - a.length);
+        const safeText = esc(rawSnippet);
+        if (escapedTerms.length === 0) return safeText;
+        const rx = new RegExp("(" + escapedTerms.map(escapeRegex).join("|") + ")", "gi");
+        return safeText.replace(rx, '<mark class="term-hit">$1</mark>');
+    }
+
+    function updateFilterBanner() {
+        const bar = document.getElementById("activeFilterBar");
+        const txt = document.getElementById("activeFilterText");
+        if (!bar || !txt) return;
+        if (activeEdge) {
+            const bookList = (activeEdge.books || []).map(b => b.title).filter(Boolean).slice(0, 3);
+            const preview = bookList.length ? ` — Sample: ${bookList.join(" · ")}` : "";
+            txt.innerText = `🔗 Co-occurrence filter: ${activeEdge.source} ↔ ${activeEdge.target} (${activeEdge.weight} shared books${preview})`;
+            bar.classList.add("open");
+        } else if (activeNode) {
+            txt.innerText = `🎯 Concept filter: ${activeNode}`;
+            bar.classList.add("open");
+        } else {
+            bar.classList.remove("open");
+        }
+        document.querySelectorAll(".concept-chip").forEach(ch => {
+            const id = ch.getAttribute("data-term");
+            ch.classList.toggle("active", activeNode === id && !activeEdge);
+        });
+    }
+
+    function renderCitations() {
+        updateFilterBanner();
+        const visible = getVisibleDossierCitations();
+        const countEl = document.getElementById("citationsCountLabel");
+        if (countEl) {
+            countEl.innerText = `Showing ${Math.min(visible.length, 250)} of ${visible.length} matching citations`;
+        }
+        const listEl = document.getElementById("citationsList");
+        if (!listEl) return;
+        if (visible.length === 0) {
+            listEl.innerHTML = `<div class="card" style="border-left-color:#ffd54f;"><div class="snippet">No citations match the active concept/edge filter. Click <strong>Clear Filter</strong> or adjust your search text.</div></div>`;
+            return;
+        }
+        listEl.innerHTML = visible.slice(0, 250).map(c => {
+            const safeSnippet = highlightSnippet(c.snippet, c.term);
+            const openHref = safeFileHref(c.url);
+            const linkHtml = openHref !== "#"
+                ? `<a class="open-link" href="${openHref}" target="_blank">📖 Open Source ↗</a>`
+                : `<span style="color:#78909c; font-size:12px;">Metadata citation</span>`;
+            return `<div class="card">
+                <div class="card-meta">
+                    <span>
+                        <span class="term-tag">${esc(c.term)}</span>
+                        <span class="mode-tag">${esc(c.mode || "text")}</span>
+                        📕 <strong>${esc(c.title)}</strong> · ${esc(c.folder || "Root")} · Page: <strong>${esc(c.page)}</strong>
+                    </span>
+                    ${linkHtml}
+                </div>
+                <div class="snippet">${safeSnippet}</div>
+            </div>`;
+        }).join("");
+    }
+
+    function layoutGraphNodes(W, H) {
+        const nodes = GRAPH_DATA.nodes || [];
+        const edges = GRAPH_DATA.edges || [];
+        const cx = W / 2;
+        const cy = H / 2;
+        const rx = Math.max(85, Math.min(W, H) * 0.34);
+        const ry = Math.max(75, H * 0.32);
+
+        nodePositions = nodes.map((n, i) => {
+            const angle = (2 * Math.PI * i) / Math.max(1, nodes.length) - Math.PI / 2;
+            const r = Math.min(44, Math.max(20, 18 + Math.sqrt(Math.max(0, n.count || 0)) * 2.4));
+            return {
+                id: n.id,
+                count: n.count || 0,
+                x: nodes.length === 1 ? cx : cx + rx * Math.cos(angle),
+                y: nodes.length === 1 ? cy : cy + ry * Math.sin(angle),
+                r: r,
+                color: PALETTE[i % PALETTE.length],
+            };
+        });
+
+        if (nodePositions.length > 2) {
+            const byId = new Map(nodePositions.map(n => [n.id, n]));
+            const pad = 54;
+            for (let step = 0; step < 55; step++) {
+                for (let i = 0; i < nodePositions.length; i++) {
+                    for (let j = i + 1; j < nodePositions.length; j++) {
+                        const a = nodePositions[i];
+                        const b = nodePositions[j];
+                        let dx = b.x - a.x;
+                        let dy = b.y - a.y;
+                        let dist = Math.hypot(dx, dy) || 1;
+                        const minSep = a.r + b.r + 58;
+                        if (dist < minSep) {
+                            const push = ((minSep - dist) / dist) * 0.14;
+                            a.x -= dx * push;
+                            a.y -= dy * push;
+                            b.x += dx * push;
+                            b.y += dy * push;
+                        }
+                    }
+                }
+                edges.forEach(e => {
+                    const a = byId.get(e.source);
+                    const b = byId.get(e.target);
+                    if (!a || !b) return;
+                    const dx = b.x - a.x;
+                    const dy = b.y - a.y;
+                    const dist = Math.hypot(dx, dy) || 1;
+                    const ideal = Math.max(115, Math.min(W, H) * 0.38);
+                    const pull = ((dist - ideal) / dist) * 0.04;
+                    a.x += dx * pull;
+                    a.y += dy * pull;
+                    b.x -= dx * pull;
+                    b.y -= dy * pull;
+                });
+                nodePositions.forEach(n => {
+                    n.x = Math.max(pad, Math.min(W - pad, n.x + (cx - n.x) * 0.015));
+                    n.y = Math.max(pad, Math.min(H - pad, n.y + (cy - n.y) * 0.015));
+                });
+            }
+        }
+    }
+
+    function drawConceptGraph(relayout = false) {
+        const canvas = document.getElementById("graphCanvas");
+        if (!canvas || !canvas.getContext) return;
+        const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 560, height: 420 };
+        const W = Math.max(360, Math.round(rect.width || 560));
+        const H = Math.max(320, Math.round(rect.height || 420));
+        const dpr = Math.min(2.5, (typeof window !== "undefined" && window.devicePixelRatio) ? window.devicePixelRatio : 1);
+
+        if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+            canvas.width = Math.round(W * dpr);
+            canvas.height = Math.round(H * dpr);
+            relayout = true;
+        }
+        if (relayout || nodePositions.length !== (GRAPH_DATA.nodes || []).length) {
+            layoutGraphNodes(W, H);
+        }
+
+        const ctx = canvas.getContext("2d");
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, W, H);
+
+        const posById = new Map(nodePositions.map(n => [n.id, n]));
+        const edges = GRAPH_DATA.edges || [];
+        edgeSegments = [];
+
+        if (nodePositions.length === 0) {
+            ctx.fillStyle = "#90a4ae";
+            ctx.font = "14px Segoe UI";
+            ctx.textAlign = "center";
+            ctx.fillText("No concepts available to plot.", W / 2, H / 2);
+            ctx.restore();
+            return;
+        }
+
+        const activeEdgeKey = activeEdge ? edgeKey(activeEdge.source, activeEdge.target) : null;
+
+        edges.forEach(e => {
+            const a = posById.get(e.source);
+            const b = posById.get(e.target);
+            if (!a || !b) return;
+            const k = edgeKey(e.source, e.target);
+            edgeSegments.push({ edge: e, key: k, n1: a, n2: b });
+            const isSelectedEdge = activeEdgeKey === k;
+            const isHoveredEdge = hoveredEdgeKey === k;
+            const isRelatedNode = activeNode && (e.source === activeNode || e.target === activeNode);
+
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+            if (isSelectedEdge) {
+                ctx.strokeStyle = "#ffd54f";
+                ctx.lineWidth = Math.min(11, 3 + e.weight * 0.9);
+            } else if (isHoveredEdge || isRelatedNode) {
+                ctx.strokeStyle = "#80cbc4";
+                ctx.lineWidth = Math.min(9, 2.5 + e.weight * 0.8);
+            } else if (activeEdgeKey || activeNode) {
+                ctx.strokeStyle = "rgba(88, 166, 255, 0.18)";
+                ctx.lineWidth = Math.min(6, 1.5 + e.weight * 0.6);
+            } else {
+                ctx.strokeStyle = "rgba(88, 166, 255, 0.55)";
+                ctx.lineWidth = Math.min(8, 1.8 + e.weight * 0.7);
+            }
+            ctx.stroke();
+
+            const mx = (a.x + b.x) / 2;
+            const my = (a.y + b.y) / 2;
+            const pillText = `${e.weight} ${e.weight === 1 ? "book" : "books"}`;
+            ctx.font = "bold 11px Segoe UI";
+            const tw = ctx.measureText(pillText).width + 12;
+            ctx.fillStyle = isSelectedEdge ? "#ffd54f" : "#111824";
+            ctx.strokeStyle = isSelectedEdge ? "#ffd54f" : "#37474f";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(mx - tw / 2, my - 10, tw, 20, 10);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = isSelectedEdge ? "#111" : "#f0883e";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(pillText, mx, my);
+        });
+
+        nodePositions.forEach(n => {
+            const isSelected = activeNode === n.id || (activeEdge && (activeEdge.source === n.id || activeEdge.target === n.id));
+            const isHovered = hoveredNodeId === n.id;
+            const dimmed = (activeNode && activeNode !== n.id) || (activeEdge && activeEdge.source !== n.id && activeEdge.target !== n.id);
+
+            ctx.save();
+            if (dimmed) ctx.globalAlpha = 0.42;
+            if (isSelected || isHovered) {
+                ctx.shadowColor = isSelected ? "#ffd54f" : "#80cbc4";
+                ctx.shadowBlur = 16;
+            }
+            ctx.beginPath();
+            ctx.arc(n.x, n.y, n.r, 0, 2 * Math.PI);
+            ctx.fillStyle = n.color;
+            ctx.fill();
+            ctx.lineWidth = isSelected ? 3.5 : 2;
+            ctx.strokeStyle = isSelected ? "#ffd54f" : "#e0f2f1";
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.fillStyle = "#0b0f14";
+            ctx.font = "bold 13px Tahoma, Segoe UI";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            const label = n.id.length > 14 ? (n.id.slice(0, 13) + "…") : n.id;
+            ctx.fillText(label, n.x, n.y - 6);
+            ctx.font = "bold 11.5px Segoe UI";
+            ctx.fillStyle = "#111";
+            ctx.fillText(`(${n.count})`, n.x, n.y + 10);
+        });
+
+        if (edges.length === 0) {
+            ctx.fillStyle = "#90a4ae";
+            ctx.font = "12px Segoe UI";
+            ctx.textAlign = "center";
+            const hintMsg = nodePositions.length < 2
+                ? "Add 2+ comma-separated concepts to reveal shared book links"
+                : "No shared books matched multiple concepts yet";
+            ctx.fillText(hintMsg, W / 2, H - 18);
+        }
+
+        ctx.restore();
+    }
+
+    function distPointToSegment(px, py, x1, y1, x2, y2) {
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+        let t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+        t = Math.max(0, Math.min(1, t));
+        return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+
+    function hitTestCanvas(x, y) {
+        for (let i = nodePositions.length - 1; i >= 0; i--) {
+            const n = nodePositions[i];
+            if (Math.hypot(x - n.x, y - n.y) <= n.r + 4) {
+                return { kind: "node", node: n };
+            }
+        }
+        let bestEdge = null;
+        let bestDist = 11;
+        edgeSegments.forEach(seg => {
+            const d = distPointToSegment(x, y, seg.n1.x, seg.n1.y, seg.n2.x, seg.n2.y);
+            if (d < bestDist) {
+                bestDist = d;
+                bestEdge = seg;
+            }
+        });
+        if (bestEdge) {
+            return { kind: "edge", seg: bestEdge };
+        }
+        return null;
+    }
+
+    function getCanvasCoords(ev) {
+        const canvas = document.getElementById("graphCanvas");
+        const rect = canvas.getBoundingClientRect();
+        return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+    }
+
+    function showTooltip(hit, x, y) {
+        const tip = document.getElementById("graphTooltip");
+        if (!tip) return;
+        if (!hit) {
+            tip.style.display = "none";
+            return;
+        }
+        if (hit.kind === "node") {
+            const n = hit.node;
+            tip.innerHTML = `<strong>${esc(n.id)}</strong><br>Citations found: <strong>${n.count}</strong><br><span style="color:#80cbc4;">Click to filter citations · Drag to move</span>`;
+        } else {
+            const e = hit.seg.edge;
+            const titles = (e.books || []).map(b => b.title).filter(Boolean).slice(0, 3);
+            const sampleHtml = titles.length ? `<br><span style="color:#b0bec5;">${titles.map(esc).join("<br>")}</span>` : "";
+            tip.innerHTML = `<strong>${esc(e.source)} ↔ ${esc(e.target)}</strong><br>Shared books: <strong>${e.weight}</strong>${sampleHtml}<br><span style="color:#ffd54f;">Click link to view co-occurrences</span>`;
+        }
+        tip.style.left = Math.max(8, Math.min(x + 14, 340)) + "px";
+        tip.style.top = Math.max(8, y - 12) + "px";
+        tip.style.display = "block";
+    }
+
+    function selectNode(termId) {
+        activeEdge = null;
+        activeNode = (activeNode === termId) ? null : (termId || null);
+        const sel = document.getElementById("termSelect");
+        if (sel) sel.value = activeNode || "all";
+        drawConceptGraph(false);
+        renderCitations();
+    }
+
+    function selectEdge(sourceTerm, targetTerm) {
+        const targetKey = edgeKey(sourceTerm, targetTerm);
+        const match = (GRAPH_DATA.edges || []).find(e => edgeKey(e.source, e.target) === targetKey);
+        if (!match) return;
+        if (activeEdge && edgeKey(activeEdge.source, activeEdge.target) === targetKey) {
+            activeEdge = null;
+        } else {
+            activeEdge = match;
+            activeNode = null;
+            const sel = document.getElementById("termSelect");
+            if (sel) sel.value = "all";
+        }
+        drawConceptGraph(false);
+        renderCitations();
+    }
+
+    function clearGraphFilter() {
+        activeNode = null;
+        activeEdge = null;
+        const sel = document.getElementById("termSelect");
+        if (sel) sel.value = "all";
+        drawConceptGraph(false);
+        renderCitations();
+    }
+
+    function renderKpisAndChips() {
+        const kpiEl = document.getElementById("dossierKpiBar");
+        if (kpiEl) {
+            const modeLabel = String(META.mode || "balanced").toUpperCase();
+            const booksCnt = META.matched_books != null ? META.matched_books : new Set(CITATIONS.map(c => c.path || c.title)).size;
+            const edgeCnt = (GRAPH_DATA.edges || []).length;
+            const timePill = META.elapsed_sec != null ? `<span class="kpi-pill">⏱️ <strong>${esc(META.elapsed_sec)}s</strong> (${esc(modeLabel)})</span>` : "";
+            const stopPill = META.cancelled ? `<span class="kpi-pill" style="border-color:#ffb74d; color:#ffd54f;">⏹ Stopped early (partial results)</span>` : "";
+            kpiEl.innerHTML = `
+                <span class="kpi-pill">📖 Citations: <strong>${CITATIONS.length.toLocaleString()}</strong></span>
+                <span class="kpi-pill">📚 Matched Books: <strong>${Number(booksCnt).toLocaleString()}</strong></span>
+                <span class="kpi-pill">🔗 Co-occurrence Links: <strong>${edgeCnt}</strong></span>
+                ${timePill}
+                ${stopPill}
+            `;
+        }
+        const summaryEl = document.getElementById("statsSummary");
+        if (summaryEl) {
+            summaryEl.innerHTML = (GRAPH_DATA.nodes || []).map((n, idx) => {
+                const col = PALETTE[idx % PALETTE.length];
+                return `<button type="button" class="concept-chip" data-term="${esc(n.id)}"><span class="chip-dot" style="background:${col};"></span><span>${esc(n.id)}</span><strong>(${n.count})</strong></button>`;
+            }).join("");
+            summaryEl.querySelectorAll(".concept-chip").forEach(btn => {
+                btn.addEventListener("click", () => selectNode(btn.getAttribute("data-term")));
+            });
+        }
+    }
+
+    function copyDossierText() {
+        const list = getVisibleDossierCitations();
+        const lines = list.map((c, idx) => `${idx + 1}. [${c.term}] ${c.title} (Page: ${c.page})\n"${c.snippet}"\n`);
+        copyTextSafe(lines.join("\n")).then(() => {
+            if (typeof alert === "function") alert(`Copied ${list.length} citations to clipboard!`);
+        });
+    }
+
+    function downloadDossierWord() {
+        const list = getVisibleDossierCitations();
+        const itemsHtml = list.map((c, idx) => `<p dir="auto"><strong>${idx + 1}. [${esc(c.term)}] ${esc(c.title)}</strong> (Page: ${esc(c.page)})<br>${esc(c.snippet)}</p><hr>`).join("");
+        const docHtml = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"></head><body><h2>Conceptual Concordance & Research Citations</h2>' + itemsHtml + '</body></html>';
+        const blob = new Blob(["\ufeff", docHtml], { type: "application/msword;charset=utf-8" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "Concordance_Citations_Dr_Farooq.doc";
+        a.click();
+    }
+
+    function saveGraphPng() {
+        const canvas = document.getElementById("graphCanvas");
+        if (!canvas || !canvas.toDataURL) return;
+        const a = document.createElement("a");
+        a.href = canvas.toDataURL("image/png");
+        a.download = "Knowledge_Graph_Dr_Farooq.png";
+        a.click();
+    }
+
+    function renderAll() {
+        renderKpisAndChips();
+        drawConceptGraph(true);
+        renderCitations();
+    }
+
+    function bindEvents() {
+        const sel = document.getElementById("termSelect");
+        if (sel) {
+            sel.innerHTML = `<option value="all">All Concepts (${CITATIONS.length})</option>`;
+            (GRAPH_DATA.nodes || []).forEach(n => {
+                const opt = document.createElement("option");
+                opt.value = n.id;
+                opt.textContent = `${n.id} (${n.count})`;
+                sel.appendChild(opt);
+            });
+            sel.addEventListener("change", () => {
+                activeEdge = null;
+                activeNode = sel.value === "all" ? null : sel.value;
+                drawConceptGraph(false);
+                renderCitations();
+            });
+        }
+
+        const localFilter = document.getElementById("localFilter");
+        if (localFilter) localFilter.addEventListener("input", renderCitations);
+
+        const clearBtn = document.getElementById("clearGraphFilterBtn");
+        if (clearBtn) clearBtn.addEventListener("click", clearGraphFilter);
+
+        const resetBtn = document.getElementById("btnResetLayout");
+        if (resetBtn) resetBtn.addEventListener("click", () => {
+            activeNode = null;
+            activeEdge = null;
+            if (sel) sel.value = "all";
+            drawConceptGraph(true);
+            renderCitations();
+        });
+
+        const pngBtn = document.getElementById("btnSaveGraphPng");
+        if (pngBtn) pngBtn.addEventListener("click", saveGraphPng);
+
+        const printBtn = document.getElementById("btnPrintDossier");
+        if (printBtn) printBtn.addEventListener("click", () => window.print());
+
+        const copyBtn = document.getElementById("btnCopyDossier");
+        if (copyBtn) copyBtn.addEventListener("click", copyDossierText);
+
+        const wordBtn = document.getElementById("btnDownloadWord");
+        if (wordBtn) wordBtn.addEventListener("click", downloadDossierWord);
+
+        const canvas = document.getElementById("graphCanvas");
+        if (canvas && canvas.addEventListener) {
+            canvas.addEventListener("pointerdown", (ev) => {
+                const pt = getCanvasCoords(ev);
+                const hit = hitTestCanvas(pt.x, pt.y);
+                if (hit && hit.kind === "node") {
+                    dragState = { node: hit.node, startX: pt.x, startY: pt.y, moved: false };
+                    canvas.style.cursor = "grabbing";
+                }
+            });
+            canvas.addEventListener("pointermove", (ev) => {
+                const pt = getCanvasCoords(ev);
+                if (dragState) {
+                    const distMoved = Math.hypot(pt.x - dragState.startX, pt.y - dragState.startY);
+                    if (distMoved > 4) dragState.moved = true;
+                    dragState.node.x = pt.x;
+                    dragState.node.y = pt.y;
+                    drawConceptGraph(false);
+                    showTooltip(null, 0, 0);
+                    return;
+                }
+                const hit = hitTestCanvas(pt.x, pt.y);
+                hoveredNodeId = hit && hit.kind === "node" ? hit.node.id : null;
+                hoveredEdgeKey = hit && hit.kind === "edge" ? hit.seg.key : null;
+                canvas.style.cursor = hit ? (hit.kind === "node" ? "grab" : "pointer") : "default";
+                drawConceptGraph(false);
+                showTooltip(hit, pt.x, pt.y);
+            });
+            canvas.addEventListener("pointerup", (ev) => {
+                const pt = getCanvasCoords(ev);
+                if (dragState) {
+                    const wasDragged = dragState.moved;
+                    const clickedNode = dragState.node;
+                    dragState = null;
+                    canvas.style.cursor = "grab";
+                    if (!wasDragged) {
+                        selectNode(clickedNode.id);
+                    }
+                    return;
+                }
+                const hit = hitTestCanvas(pt.x, pt.y);
+                if (hit && hit.kind === "node") {
+                    selectNode(hit.node.id);
+                } else if (hit && hit.kind === "edge") {
+                    selectEdge(hit.seg.edge.source, hit.seg.edge.target);
+                }
+            });
+            canvas.addEventListener("pointerleave", () => {
+                dragState = null;
+                hoveredNodeId = null;
+                hoveredEdgeKey = null;
+                canvas.style.cursor = "default";
+                showTooltip(null, 0, 0);
+                drawConceptGraph(false);
+            });
+        }
+
+        if (typeof window !== "undefined" && window.addEventListener) {
+            window.addEventListener("resize", () => drawConceptGraph(false));
+        }
+        renderAll();
+    }
+
+    if (typeof window !== "undefined") {
+        window.renderCitations = renderCitations;
+        window.copyDossierText = copyDossierText;
+        window.downloadDossierWord = downloadDossierWord;
+        window.__DOSSIER_TEST_API__ = {
+            getVisibleCitations: getVisibleDossierCitations,
+            selectNode: selectNode,
+            selectEdge: selectEdge,
+            clearGraphFilter: clearGraphFilter,
+            renderAll: renderAll,
+            getState: () => ({ activeNode, activeEdge, nodes: GRAPH_DATA.nodes || [], edges: GRAPH_DATA.edges || [] }),
+        };
+    }
+
+    if (typeof document !== "undefined") {
+        if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", bindEvents);
+        } else {
+            bindEvents();
+        }
+    }
+})();
+"""
+
+CONCORDANCE_MODAL_SCRIPT = r"""
+(function () {
+    let concTerms = [];
+    let concMode = "balanced";
+    let concPollTimer = null;
+
+    function parseTermList(raw) {
+        const out = [];
+        const seen = new Set();
+        String(raw || "").split(/[,،]+/).forEach(part => {
+            const clean = part.trim();
+            if (clean && !seen.has(clean.toLowerCase())) {
+                seen.add(clean.toLowerCase());
+                out.push(clean);
+            }
+        });
+        return out;
+    }
+
+    function qsa(sel, root) {
+        const scope = root || (typeof document !== "undefined" ? document : null);
+        if (scope && typeof scope.querySelectorAll === "function") {
+            return Array.from(scope.querySelectorAll(sel));
+        }
+        return [];
+    }
+
+    function escHtml(s) {
+        return String(s || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
+    function escapeRx(s) {
+        return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function renderConcChips() {
+        const box = document.getElementById("concTermChips");
+        const hint = document.getElementById("concHintText");
+        if (!box) return;
+        if (concTerms.length === 0) {
+            box.innerHTML = '<span style="font-size:12px; color:#78909c;">No concept chips added yet — type above &amp; press Enter, or pick a starter set below.</span>';
+        } else {
+            box.innerHTML = concTerms.map((t, idx) =>
+                `<span class="conc-chip"><span>${escHtml(t)}</span><button type="button" class="conc-chip-rm" data-idx="${idx}" title="Remove">×</button></span>`
+            ).join("");
+            qsa(".conc-chip-rm", box).forEach(btn => {
+                btn.addEventListener("click", () => {
+                    const i = parseInt(btn.getAttribute("data-idx"), 10);
+                    if (!isNaN(i)) concTerms.splice(i, 1);
+                    renderConcChips();
+                });
+            });
+        }
+        if (hint) {
+            if (concTerms.length >= 2) {
+                hint.innerText = `✨ Ready to map ${concTerms.length} concepts and discover books connecting them.`;
+                hint.style.color = "#80cbc4";
+            } else {
+                hint.innerText = "💡 Tip: Add 2+ comma-separated concepts to draw links between ideas across your books.";
+                hint.style.color = "#ffd54f";
+            }
+        }
+    }
+
+    function commitConcInput() {
+        const inp = document.getElementById("concTermsInput");
+        if (!inp) return;
+        const added = parseTermList(inp.value);
+        if (added.length > 0) {
+            const seen = new Set(concTerms.map(t => t.toLowerCase()));
+            added.forEach(t => {
+                if (!seen.has(t.toLowerCase())) {
+                    seen.add(t.toLowerCase());
+                    concTerms.push(t);
+                }
+            });
+            inp.value = "";
+            renderConcChips();
+        }
+    }
+
+    function updateScopeUi() {
+        const scopeSel = document.getElementById("concScopeSelect");
+        const filterRow = document.getElementById("concFilterRow");
+        const infoEl = document.getElementById("concScopeSummary");
+        const totalAll = (window.LIBRARY_BOOKS || []).length;
+        const visList = (typeof filteredBooks !== "undefined" && Array.isArray(filteredBooks)) ? filteredBooks : (window.LIBRARY_BOOKS || []);
+        const scope = scopeSel ? scopeSel.value : "all";
+        if (filterRow) {
+            filterRow.style.display = (scope === "folder") ? "block" : "none";
+        }
+        if (infoEl) {
+            if (scope === "filtered") {
+                const capNote = visList.length > 400 ? " (bridge scans first 400 matching files)" : "";
+                infoEl.innerText = `Scope: ${visList.length.toLocaleString()} currently filtered book(s)${capNote}`;
+            } else if (scope === "folder") {
+                const kw = (document.getElementById("concFilterInput")?.value || "").trim();
+                infoEl.innerText = kw ? `Scope: Books matching "${kw}"` : "Scope: Enter folder or title keyword above";
+            } else {
+                infoEl.innerText = `Scope: Entire archive (${totalAll.toLocaleString()} indexed files)`;
+            }
+        }
+    }
+
+    function setConcMode(mode) {
+        concMode = (mode === "fast" || mode === "balanced" || mode === "deep") ? mode : "balanced";
+        qsa(".conc-mode-card").forEach(card => {
+            card.classList.toggle("active", card.getAttribute("data-mode") === concMode);
+        });
+        const ocrWrap = document.getElementById("concOcrWrap");
+        if (ocrWrap) {
+            ocrWrap.style.display = (concMode === "fast") ? "none" : "flex";
+        }
+    }
+
+    function getScopedBookCount() {
+        const scope = document.getElementById("concScopeSelect")?.value || "all";
+        const all = window.LIBRARY_BOOKS || [];
+        const visList = (typeof filteredBooks !== "undefined" && Array.isArray(filteredBooks)) ? filteredBooks : all;
+        if (scope === "filtered") return visList.length;
+        return all.length;
+    }
+
+    function setConcBusy(isBusy) {
+        const runBtn = document.getElementById("concRunBtn");
+        const stopBtn = document.getElementById("concStopBtn");
+        const progWrap = document.getElementById("concProgressWrap");
+        if (runBtn) runBtn.disabled = isBusy;
+        if (stopBtn) stopBtn.style.display = isBusy ? "inline-flex" : "none";
+        if (progWrap) progWrap.style.display = isBusy ? "block" : "none";
+    }
+
+    function stopConcPolling() {
+        if (concPollTimer) {
+            clearInterval(concPollTimer);
+            concPollTimer = null;
+        }
+    }
+
+    function buildOfflineInstantDossier(terms, booksSubset) {
+        const tStart = performance.now();
+        const combinedRx = new RegExp(terms.map(escapeRx).join("|"), "i");
+        const termPatterns = terms.map(t => ({ term: t, rx: new RegExp(escapeRx(t), "gi") }));
+        const termCounts = {};
+        terms.forEach(t => { termCounts[t] = 0; });
+        const coOcc = {};
+        const edgeBooks = {};
+        const records = [];
+        const matchedBookSet = new Set();
+
+        for (let i = 0; i < booksSubset.length; i++) {
+            const b = booksSubset[i];
+            const hay = [b.t || "", b.f || "", b.tg || "", b.nt || "", b.sn || ""].filter(Boolean).join(" — ");
+            if (!hay || !combinedRx.test(hay)) continue;
+            const foundInBook = new Set();
+            termPatterns.forEach(({ term, rx }) => {
+                rx.lastIndex = 0;
+                let match;
+                let hitsForTerm = 0;
+                while ((match = rx.exec(hay)) !== null) {
+                    hitsForTerm++;
+                    if (hitsForTerm <= 2 && records.length < 1800) {
+                        const s = Math.max(0, match.index - 140);
+                        const e = Math.min(hay.length, match.index + match[0].length + 140);
+                        const snip = (s > 0 ? "..." : "") + hay.slice(s, e) + (e < hay.length ? "..." : "");
+                        records.push({
+                            term: term,
+                            title: b.t || "Untitled",
+                            folder: b.f || "Root",
+                            date: b.dt || "",
+                            path: b.p || "",
+                            url: b.u || "",
+                            page: "Metadata",
+                            mode: "metadata",
+                            snippet: snip,
+                        });
+                    }
+                    if (match[0].length === 0) break;
+                }
+                if (hitsForTerm > 0) {
+                    termCounts[term] += hitsForTerm;
+                    foundInBook.add(term);
+                }
+            });
+            if (foundInBook.size > 0) {
+                matchedBookSet.add(b.p || b.t || String(i));
+                const sorted = [...foundInBook].sort();
+                for (let x = 0; x < sorted.length; x++) {
+                    for (let y = x + 1; y < sorted.length; y++) {
+                        const k = sorted[x] + "\u0000" + sorted[y];
+                        coOcc[k] = (coOcc[k] || 0) + 1;
+                        if (!edgeBooks[k]) edgeBooks[k] = [];
+                        if (edgeBooks[k].length < 25) edgeBooks[k].push({ title: b.t || "Untitled", path: b.p || "" });
+                    }
+                }
+            }
+        }
+
+        const nodes = terms.map(t => ({ id: t, count: termCounts[t] || 0 }));
+        const edges = Object.keys(coOcc).map(k => {
+            const parts = k.split("\u0000");
+            return { source: parts[0], target: parts[1], weight: coOcc[k], books: edgeBooks[k] || [] };
+        });
+
+        const payload = {
+            graph: { nodes, edges },
+            citations: records,
+            meta: {
+                mode: "fast (offline)",
+                matched_books: matchedBookSet.size,
+                docs_scanned: booksSubset.length,
+                docs_total: booksSubset.length,
+                elapsed_sec: Number(((performance.now() - tStart) / 1000).toFixed(2)),
+                cancelled: false,
+            },
+        };
+
+        const safeDataJson = JSON.stringify(payload).replace(/<\/script/gi, "<\\/script");
+        const cssText = (typeof DOSSIER_RUNTIME_CSS !== "undefined") ? DOSSIER_RUNTIME_CSS : "";
+        const jsText = (typeof DOSSIER_RUNTIME_JS !== "undefined") ? DOSSIER_RUNTIME_JS : "";
+        const docHtml = [
+            '<!DOCTYPE html>',
+            '<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">',
+            '<title>Conceptual Concordance &amp; Knowledge Graph — Instant Dossier</title>',
+            '<style>' + cssText + '</style></head><body>',
+            '<div class="header">',
+            '<h1>🧠 Conceptual Concordance &amp; Interactive Knowledge Graph</h1>',
+            '<div class="gift">✨ A Loving Gift from <strong>Dr. Farooq Hussain Shah</strong> &amp; <strong>Gemini</strong> to All Students &amp; Scholars ✨</div>',
+            '<div id="dossierKpiBar" class="kpi-bar"></div>',
+            '<div class="header-actions">',
+            '<button id="btnPrintDossier" type="button" class="action-btn" style="background:#00897b;">🖨️ Print / Save PDF</button>',
+            '<button id="btnCopyDossier" type="button" class="action-btn" style="background:#1565c0;">📋 Copy Visible Citations</button>',
+            '<button id="btnDownloadWord" type="button" class="action-btn" style="background:#4527a0;">📘 Download MS Word (.doc)</button>',
+            '</div></div>',
+            '<div class="layout">',
+            '<div class="panel"><div class="panel-top"><h2>🕸️ Interactive Concept Web</h2><div style="display:flex; gap:6px;">',
+            '<button id="btnResetLayout" type="button" class="mini-btn">🔄 Reset Layout</button>',
+            '<button id="btnSaveGraphPng" type="button" class="mini-btn">🖼️ Save PNG</button></div></div>',
+            '<div class="graph-stage"><canvas id="graphCanvas" width="560" height="420"></canvas><div id="graphTooltip" class="graph-tooltip"></div></div>',
+            '<div class="graph-hint">💡 <strong>Tip:</strong> Click nodes or connecting lines to filter citations.</div>',
+            '<div id="statsSummary" class="concept-chips"></div></div>',
+            '<div class="panel"><div class="panel-top"><h2>📖 Contextual Citations</h2><span id="citationsCountLabel" style="font-size:12.5px; color:#8b949e;"></span></div>',
+            '<div class="filter-bar"><select id="termSelect"><option value="all">All Concepts</option></select>',
+            '<input type="text" id="localFilter" placeholder="Filter inside citations or book titles..." style="flex:1; min-width:200px;"></div>',
+            '<div id="activeFilterBar" class="active-filter-bar"><span id="activeFilterText"></span><button id="clearGraphFilterBtn" type="button" class="mini-btn">✕ Clear Filter</button></div>',
+            '<div id="citationsList"></div></div></div>',
+            '<script>window.DOSSIER_DATA = ' + safeDataJson + ';<' + '/script>',
+            '<script>' + jsText + '<' + '/script>',
+            '</body></html>',
+        ].join("\n");
+
+        const blob = new Blob([docHtml], { type: "text/html;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const win = window.open(url, "_blank");
+        if (!win) {
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "Conceptual_Research_Dossier.html";
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+        }
+        return records.length;
+    }
+
+    function closeConcordanceModal() {
+        stopConcPolling();
+        setConcBusy(false);
+        const m = document.getElementById("concordanceModal");
+        if (m) m.classList.remove("open");
+    }
+
+    function openConcordanceModal() {
+        const m = document.getElementById("concordanceModal");
+        if (!m) return;
+        const statusEl = document.getElementById("concStatusMsg");
+        if (statusEl) statusEl.innerText = "";
+        setConcBusy(false);
+
+        const scopeSel = document.getElementById("concScopeSelect");
+        const all = window.LIBRARY_BOOKS || [];
+        const visList = (typeof filteredBooks !== "undefined" && Array.isArray(filteredBooks)) ? filteredBooks : all;
+        if (scopeSel) {
+            const filtOpt = scopeSel.querySelector('option[value="filtered"]');
+            const allOpt = scopeSel.querySelector('option[value="all"]');
+            if (filtOpt) filtOpt.textContent = `🎯 Current Filtered View (${visList.length.toLocaleString()} books)`;
+            if (allOpt) allOpt.textContent = `🌐 Entire Active Library (${all.length.toLocaleString()} files)`;
+            if (visList.length > 0 && visList.length < all.length) {
+                scopeSel.value = "filtered";
+            } else {
+                scopeSel.value = "all";
+            }
+        }
+        updateScopeUi();
+
+        const scopedCount = getScopedBookCount();
+        setConcMode(scopedCount > 150 ? "fast" : "balanced");
+        renderConcChips();
+
+        m.classList.add("open");
+        setTimeout(() => {
+            const inp = document.getElementById("concTermsInput");
+            if (inp) inp.focus();
+        }, 60);
+    }
+
+    function submitWebConcordance() {
+        commitConcInput();
+        const statusEl = document.getElementById("concStatusMsg");
+        if (concTerms.length === 0) {
+            if (statusEl) statusEl.innerText = "⚠️ Step 1: Please enter or pick at least one concept or thinker.";
+            return;
+        }
+        const termsCsv = concTerms.join(", ");
+        const scope = document.getElementById("concScopeSelect")?.value || "all";
+        const filterKw = (scope === "folder") ? (document.getElementById("concFilterInput")?.value || "").trim() : "";
+        const all = window.LIBRARY_BOOKS || [];
+        const visList = (typeof filteredBooks !== "undefined" && Array.isArray(filteredBooks)) ? filteredBooks : all;
+        let scopedPaths = null;
+        let offlineSubset = all;
+        if (scope === "filtered") {
+            offlineSubset = visList;
+            scopedPaths = visList.slice(0, 400).map(b => b.p).filter(Boolean);
+        } else if (scope === "folder" && filterKw) {
+            const kwLow = filterKw.toLowerCase();
+            offlineSubset = all.filter(b => `${b.p || ""} ${b.t || ""} ${b.f || ""}`.toLowerCase().includes(kwLow));
+        }
+
+        const liveOcr = document.getElementById("concLiveOcrCb")?.checked ? "1" : "0";
+        const progFill = document.getElementById("concProgressFill");
+        const progText = document.getElementById("concProgressText");
+
+        stopConcPolling();
+        setConcBusy(true);
+        if (progFill) progFill.style.width = "12%";
+        if (progText) progText.innerText = concMode === "fast" ? "⚡ Running instant concordance..." : "Starting concordance scan...";
+        if (statusEl) statusEl.innerText = concMode === "fast" ? "⚡ Mapping concepts instantly..." : "⏳ Scanning texts & compiling Knowledge Graph...";
+
+        if (concMode === "fast") {
+            callLocalBridge("run_concordance", {
+                terms: termsCsv,
+                filter: filterKw,
+                mode: "fast",
+                live_ocr: "0",
+                paths: scopedPaths || [],
+                async: "0",
+            }, "POST", { timeoutMs: 8000 }).then(res => {
+                setConcBusy(false);
+                if (res && res.status === "ok") {
+                    if (statusEl) statusEl.innerText = `✅ Found ${res.count} citations in <1s! Opening Dossier...`;
+                    setTimeout(closeConcordanceModal, 800);
+                } else {
+                    const offlineCount = buildOfflineInstantDossier(concTerms, offlineSubset);
+                    if (statusEl) statusEl.innerText = `✅ Instant Offline Dossier opened (${offlineCount} citations)!`;
+                    setTimeout(closeConcordanceModal, 800);
+                }
+            }).catch(() => {
+                setConcBusy(false);
+                const offlineCount = buildOfflineInstantDossier(concTerms, offlineSubset);
+                if (statusEl) statusEl.innerText = `⚡ Offline Instant Dossier ready (${offlineCount} citations)!`;
+                setTimeout(closeConcordanceModal, 800);
+            });
+            return;
+        }
+
+        const payload = {
+            terms: termsCsv,
+            filter: filterKw,
+            live_ocr: liveOcr,
+            mode: concMode,
+            max_pages: concMode === "balanced" ? 40 : 0,
+            paths: scopedPaths || [],
+            async: "1",
+        };
+
+        callLocalBridge("run_concordance", payload, "POST", { timeoutMs: 12000 }).then(startRes => {
+            if (!startRes || startRes.error) {
+                setConcBusy(false);
+                if (statusEl) statusEl.innerText = "❌ " + (startRes?.message || startRes?.error || "Could not start scan.");
+                return;
+            }
+            const jobId = startRes.job_id;
+            concPollTimer = setInterval(() => {
+                callLocalBridge("concordance_status", {}, "GET", { timeoutMs: 2500 }).then(st => {
+                    if (!st || (jobId && st.job_id && st.job_id !== jobId)) return;
+                    const tot = Math.max(1, st.total || 0);
+                    const proc = Math.max(0, st.processed || 0);
+                    const pct = st.total > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 25;
+                    if (progFill) progFill.style.width = pct + "%";
+                    if (progText) {
+                        progText.innerText = st.total > 0
+                            ? `${proc} / ${st.total} books · ${st.current_title || ""}`
+                            : (st.current_title || "Working...");
+                    }
+                    if (!st.running) {
+                        stopConcPolling();
+                        setConcBusy(false);
+                        if (st.status === "done") {
+                            if (statusEl) statusEl.innerText = `✅ Found ${st.count} citations! Opening Knowledge Graph Dossier...`;
+                            setTimeout(closeConcordanceModal, 900);
+                        } else if (st.status === "cancelled") {
+                            if (statusEl) statusEl.innerText = `⏹ Stopped early — compiled ${st.count} partial citations.`;
+                        } else {
+                            if (statusEl) statusEl.innerText = "❌ " + (st.error || "Concordance finished with an error.");
+                        }
+                    }
+                }).catch(() => {});
+            }, 300);
+        }).catch(() => {
+            setConcBusy(false);
+            if (statusEl) {
+                statusEl.innerHTML = '⚠️ Full-PDF scan needs the desktop Studio Bridge running. Switch to <strong>⚡ Instant</strong> above to map metadata &amp; notes offline!';
+            }
+        });
+    }
+
+    function bindConcordanceModal() {
+        const inp = document.getElementById("concTermsInput");
+        if (inp) {
+            inp.addEventListener("keydown", (e) => {
+                if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (inp.value.trim()) {
+                        commitConcInput();
+                    } else {
+                        submitWebConcordance();
+                    }
+                } else if (e.key === "," || e.key === "،") {
+                    e.preventDefault();
+                    commitConcInput();
+                }
+            });
+        }
+        const addBtn = document.getElementById("concAddBtn");
+        if (addBtn) addBtn.addEventListener("click", commitConcInput);
+
+        const clearBtn = document.getElementById("concClearTermsBtn");
+        if (clearBtn) clearBtn.addEventListener("click", () => {
+            concTerms = [];
+            if (inp) inp.value = "";
+            renderConcChips();
+        });
+
+        qsa(".conc-preset-btn").forEach(btn => {
+            btn.addEventListener("click", () => {
+                const raw = btn.getAttribute("data-preset") || "";
+                concTerms = parseTermList(raw);
+                if (inp) inp.value = "";
+                renderConcChips();
+            });
+        });
+
+        qsa(".conc-mode-card").forEach(card => {
+            card.addEventListener("click", () => setConcMode(card.getAttribute("data-mode")));
+        });
+
+        const scopeSel = document.getElementById("concScopeSelect");
+        if (scopeSel) scopeSel.addEventListener("change", updateScopeUi);
+
+        const filterInp = document.getElementById("concFilterInput");
+        if (filterInp) filterInp.addEventListener("input", updateScopeUi);
+
+        const stopBtn = document.getElementById("concStopBtn");
+        if (stopBtn) stopBtn.addEventListener("click", () => {
+            const progText = document.getElementById("concProgressText");
+            if (progText) progText.innerText = "Stopping scan cleanly...";
+            callLocalBridge("cancel_concordance", {}, "POST", { timeoutMs: 2500 }).catch(() => {});
+        });
+
+        const runBtn = document.getElementById("concRunBtn");
+        if (runBtn) runBtn.addEventListener("click", submitWebConcordance);
+
+        qsa("[data-close-conc]").forEach(el => {
+            el.addEventListener("click", closeConcordanceModal);
+        });
+    }
+
+    window.openConcordanceModal = openConcordanceModal;
+    window.closeConcordanceModal = closeConcordanceModal;
+    window.submitWebConcordance = submitWebConcordance;
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", bindConcordanceModal);
+    } else {
+        bindConcordanceModal();
+    }
+})();
+"""
+
 
 def generate_html_interface(db):
     seen_hashes = {}
@@ -1395,29 +2820,30 @@ def generate_html_interface(db):
             }
         )
 
-    out_dir = get_active_output_dir()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for old_f in out_dir.glob("library_data_*.js"):
-        try:
-            old_f.unlink()
-        except Exception:
-            pass
+    with HTML_BUILD_LOCK:
+        out_dir = get_active_output_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for old_f in out_dir.glob("library_data_*.js"):
+            try:
+                old_f.unlink()
+            except Exception:
+                pass
 
-    build_ts = int(time.time())
-    db_sig = f"{Path(DB_FILE).name}::{len(items_list)}"
-    script_tags = []
-    for chunk_idx in range(0, max(1, len(items_list)), CHUNK_SIZE):
-        part_num = (chunk_idx // CHUNK_SIZE) + 1
-        chunk_name = f"library_data_{part_num}.js"
-        chunk_path = out_dir / chunk_name
-        chunk_slice = items_list[chunk_idx : chunk_idx + CHUNK_SIZE]
-        with chunk_path.open("w", encoding="utf-8") as js_f:
-            js_f.write("window.LIBRARY_BOOKS = (window.LIBRARY_BOOKS || []).concat(")
-            json.dump(chunk_slice, js_f, ensure_ascii=False, separators=(",", ":"))
-            js_f.write(");")
-        script_tags.append(f'<script src="{chunk_name}?v={build_ts}"></script>')
+        build_ts = int(time.time())
+        db_sig = f"{Path(DB_FILE).name}::{len(items_list)}"
+        script_tags = []
+        for chunk_idx in range(0, max(1, len(items_list)), CHUNK_SIZE):
+            part_num = (chunk_idx // CHUNK_SIZE) + 1
+            chunk_name = f"library_data_{part_num}.js"
+            chunk_path = out_dir / chunk_name
+            chunk_slice = items_list[chunk_idx : chunk_idx + CHUNK_SIZE]
+            with chunk_path.open("w", encoding="utf-8") as js_f:
+                js_f.write("window.LIBRARY_BOOKS = (window.LIBRARY_BOOKS || []).concat(")
+                json.dump(chunk_slice, js_f, ensure_ascii=False, separators=(",", ":"))
+                js_f.write(");")
+            script_tags.append(f'<script src="{chunk_name}?v={build_ts}"></script>')
 
-    scripts_block = "\n".join(script_tags)
+        scripts_block = "\n".join(script_tags)
 
     author_photo = get_embedded_author_photo()
     avatar_html = (
@@ -1432,6 +2858,8 @@ def generate_html_interface(db):
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+{get_studio_html_marker()}
+<meta name="studio-db-sig" content="{html.escape(db_sig, quote=True)}">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' file: blob:; style-src 'unsafe-inline'; img-src file: data: blob:; media-src file: blob:; frame-src file: blob:; connect-src http://127.0.0.1:{LOCAL_PORT}; base-uri 'none'; form-action 'none';">
 <title>Dr. Farooq Hussain Shah — Digital Research Archive & Book Reader Studio</title>
 <style>
@@ -1780,6 +3208,25 @@ def generate_html_interface(db):
 
     .footer {{ text-align: center; margin-top: 35px; padding: 20px; border-top: 1px solid #232732; color: #b0bec5; font-size: 14px; line-height: 1.8; background: #12151b; }}
     .footer strong {{ color: #ffd54f; }}
+    .live-sync-bar {{ display: none; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: #102a2e; border: 1px solid #00897b; border-radius: 8px; padding: 7px 14px; margin-bottom: 10px; font-size: 13px; color: #b2dfdb; }}
+    .conc-step {{ background: #10141c; border: 1px solid #262e3a; border-radius: 10px; padding: 12px 14px; }}
+    .conc-step-title {{ font-size: 13px; font-weight: bold; color: #80cbc4; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }}
+    .conc-chips-box {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; min-height: 26px; align-items: center; }}
+    .conc-chip {{ display: inline-flex; align-items: center; gap: 6px; background: #263238; border: 1px solid #4db6ac; color: #e0f2f1; padding: 3px 10px; border-radius: 999px; font-size: 12.5px; direction: auto; }}
+    .conc-chip-rm {{ background: transparent !important; color: #ffd54f !important; padding: 0 3px !important; font-size: 14px !important; line-height: 1; border-radius: 50%; }}
+    .conc-presets {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }}
+    .conc-preset-btn {{ background: #1c2430; border: 1px solid #303a4a; color: #cfd8dc; font-size: 12px; padding: 4px 10px; border-radius: 999px; }}
+    .conc-preset-btn:hover {{ border-color: #b39ddb; color: #fff; }}
+    .conc-modes {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }}
+    @media (max-width: 640px) {{ .conc-modes {{ grid-template-columns: 1fr; }} }}
+    .conc-mode-card {{ background: #141922; border: 2px solid #2a3240; border-radius: 10px; padding: 9px 10px; text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 3px; color: #cfd8dc; }}
+    .conc-mode-card:hover {{ border-color: #5e35b1; }}
+    .conc-mode-card.active {{ border-color: #4db6ac; background: #0f2526; color: #fff; }}
+    .conc-mode-card strong {{ font-size: 13px; color: #fff; }}
+    .conc-mode-card span {{ font-size: 11.5px; color: #90a4ae; line-height: 1.35; }}
+    .conc-progress-wrap {{ display: none; background: #0c1016; border: 1px solid #2b3442; border-radius: 10px; padding: 10px 12px; }}
+    .conc-progress-track {{ width: 100%; height: 9px; background: #1c2330; border-radius: 999px; overflow: hidden; margin-bottom: 6px; }}
+    .conc-progress-fill {{ width: 0%; height: 100%; background: linear-gradient(90deg, #00897b, #7e57c2); transition: width 0.25s ease; }}
 </style>
 </head>
 <body>
@@ -1796,6 +3243,14 @@ def generate_html_interface(db):
     <div class="guide-bar">
         <span>🖱️ <strong>Single Click:</strong> Inspector | <strong>Double Click:</strong> Modal Preview | <strong>Right-Click:</strong> Book Reader, Cut, Delete</span>
         <span>📖 <strong>Classic Book Reader:</strong> 3D Page-Flip, Fit-to-Screen & Zoom, Cite/Save Quotes</span>
+    </div>
+
+    <div id="liveSyncBar" class="live-sync-bar">
+        <span id="liveSyncText">🔄 Checking active database sync...</span>
+        <div style="display:flex; gap:8px; align-items:center;">
+            <button id="liveSyncBtn" onclick="syncAndReloadLibrary(false)" style="background:#00897b; color:#fff; font-weight:bold; padding:5px 12px;">🔄 Sync Now &amp; Reload</button>
+            <button onclick="document.getElementById('liveSyncBar').style.display='none'" style="background:#2e3846; color:#cfd8dc; padding:4px 10px;">✕</button>
+        </div>
     </div>
 
     <div class="controls">
@@ -1918,26 +3373,82 @@ def generate_html_interface(db):
 </div>
 
 <!-- CONCEPTUAL CONCORDANCE & KNOWLEDGE GRAPH MODAL -->
-<div class="modal-overlay" id="concordanceModal" onclick="if(event.target.id==='concordanceModal') this.classList.remove('open')">
-    <div class="modal-box" style="max-width:560px;" onclick="event.stopPropagation()">
+<div class="modal-overlay" id="concordanceModal" onclick="if(event.target.id==='concordanceModal') closeConcordanceModal()">
+    <div class="modal-box" style="max-width:720px;" onclick="event.stopPropagation()">
         <div class="modal-header">
-            <strong style="color:#b39ddb; font-size:17px;">🧠 Conceptual Concordance &amp; Knowledge Graph</strong>
-            <button onclick="document.getElementById('concordanceModal').classList.remove('open')" style="background:#c62828;">✖ Close</button>
+            <strong style="color:#b39ddb; font-size:17px;">🧠 Conceptual Concordance &amp; Knowledge Graph Builder</strong>
+            <button type="button" data-close-conc="1" style="background:#c62828;">✖ Close</button>
         </div>
-        <div style="padding:18px; display:flex; flex-direction:column; gap:12px;">
-            <p style="margin:0; font-size:13.5px; color:#b0bec5;">
-                Enter concepts, terms, or thinkers separated by commas (Urdu or English) to extract contextual citations and map their co-occurrence across your library:
-            </p>
-            <input type="text" id="concTermsInput" placeholder="e.g. ردِ تشکیل, سوسئیر, معنی  OR  Marx, Hegel, History" style="width:100%; padding:10px 14px; border-radius:10px; border:1px solid #4db6ac; background:#0c0e12; color:#fff; font-size:14.5px; direction:auto;">
-            <input type="text" id="concFilterInput" placeholder="Optional: Filter by folder or book title keyword (leave blank for ALL)" style="width:100%; padding:9px 14px; border-radius:10px; border:1px solid #374151; background:#0c0e12; color:#fff; font-size:13.5px; direction:auto;">
-            <label style="font-size:13px; color:#cfd8dc; display:flex; align-items:center; gap:8px; cursor:pointer;">
-                <input type="checkbox" id="concLiveOcrCb">
-                <span>Also run live Urdu/English OCR on unindexed scanned PDFs (first 15 pages per book)</span>
-            </label>
+        <div style="padding:16px 18px; display:flex; flex-direction:column; gap:12px;">
+            <div class="conc-step">
+                <div class="conc-step-title">
+                    <span>Step 1 · Pick or Add Concepts (Urdu or English)</span>
+                    <button type="button" id="concClearTermsBtn" style="background:#263238; font-size:11.5px; padding:3px 9px;">Clear All</button>
+                </div>
+                <div style="display:flex; gap:8px;">
+                    <input type="text" id="concTermsInput" placeholder="Type concept(s) separated by commas &amp; press Enter (e.g. ردِ تشکیل, معنی)" style="flex:1; padding:9px 14px; border-radius:10px; border:1px solid #4db6ac; background:#0c0e12; color:#fff; font-size:14px; direction:auto;">
+                    <button type="button" id="concAddBtn" style="background:#00897b; color:#fff; font-weight:bold; padding:8px 14px;">➕ Add</button>
+                </div>
+                <div id="concTermChips" class="conc-chips-box"></div>
+                <div id="concHintText" style="font-size:12px; color:#ffd54f; margin-top:6px;"></div>
+                <div class="conc-presets">
+                    <span style="font-size:11.5px; color:#8b949e; align-self:center;">Starter Presets:</span>
+                    <button type="button" class="conc-preset-btn" data-preset="تنقید, معنی, علامت">🕌 Urdu Criticism</button>
+                    <button type="button" class="conc-preset-btn" data-preset="قرآن, حدیث, فقہ, تصوف">📜 Islamic Scholarship</button>
+                    <button type="button" class="conc-preset-btn" data-preset="Marx, Hegel, History, Ideology">⚖️ Critical Theory</button>
+                </div>
+            </div>
+
+            <div class="conc-step">
+                <div class="conc-step-title">
+                    <span>Step 2 · Choose Library Scope</span>
+                    <span id="concScopeSummary" style="font-size:11.5px; color:#90a4ae; font-weight:normal;"></span>
+                </div>
+                <select id="concScopeSelect" style="width:100%; max-width:none; border-radius:10px; padding:8px 12px; background:#0c0e12;">
+                    <option value="filtered">🎯 Current Filtered View</option>
+                    <option value="folder">📁 Specific Folder or Title Keyword...</option>
+                    <option value="all">🌐 Entire Active Library</option>
+                </select>
+                <div id="concFilterRow" style="display:none; margin-top:8px;">
+                    <input type="text" id="concFilterInput" placeholder="Enter folder name or book title keyword..." style="width:100%; padding:8px 12px; border-radius:10px; border:1px solid #374151; background:#0c0e12; color:#fff; font-size:13px; direction:auto;">
+                </div>
+            </div>
+
+            <div class="conc-step">
+                <div class="conc-step-title">
+                    <span>Step 3 · Choose Search Speed &amp; Depth</span>
+                </div>
+                <div class="conc-modes">
+                    <button type="button" class="conc-mode-card" data-mode="fast">
+                        <strong>⚡ Instant (&lt;1 sec)</strong>
+                        <span>Titles, folders, notes, tags &amp; OCR cache. Works offline too!</span>
+                    </button>
+                    <button type="button" class="conc-mode-card active" data-mode="balanced">
+                        <strong>⚖️ Balanced (Recommended)</strong>
+                        <span>Full text of first 40 PDF pages + Word, Slides &amp; Notes.</span>
+                    </button>
+                    <button type="button" class="conc-mode-card" data-mode="deep">
+                        <strong>🔍 Deep Scan (All Pages)</strong>
+                        <span>Reads every single page across all matching PDFs &amp; docs.</span>
+                    </button>
+                </div>
+                <label id="concOcrWrap" style="font-size:12.5px; color:#cfd8dc; display:flex; align-items:center; gap:8px; cursor:pointer; margin-top:9px;">
+                    <input type="checkbox" id="concLiveOcrCb">
+                    <span>Run live Urdu/English OCR on unindexed scanned PDFs (first 15 pages/book)</span>
+                </label>
+            </div>
+
+            <div id="concProgressWrap" class="conc-progress-wrap">
+                <div class="conc-progress-track"><div id="concProgressFill" class="conc-progress-fill"></div></div>
+                <div id="concProgressText" style="font-size:12px; color:#b0bec5; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Preparing...</div>
+            </div>
+
             <div id="concStatusMsg" style="font-size:13px; color:#ffd54f; min-height:20px;"></div>
-            <div style="display:flex; gap:10px; justify-content:flex-end;">
-                <button onclick="document.getElementById('concordanceModal').classList.remove('open')" style="background:#37474f;">Cancel</button>
-                <button id="concRunBtn" onclick="submitWebConcordance()" style="background:#5e35b1; color:#fff; font-weight:bold; padding:9px 18px;">🚀 Build Knowledge Graph</button>
+
+            <div style="display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap;">
+                <button type="button" id="concStopBtn" style="display:none; background:#c62828; color:#fff; font-weight:bold;">⏹ Stop</button>
+                <button type="button" data-close-conc="1" style="background:#37474f;">Cancel</button>
+                <button type="button" id="concRunBtn" style="background:#5e35b1; color:#fff; font-weight:bold; padding:9px 20px;">🚀 Build Knowledge Graph</button>
             </div>
         </div>
     </div>
@@ -2001,7 +3512,7 @@ def generate_html_interface(db):
 
 <div class="footer">
     <div dir="rtl" style="font-family: 'Jameel Noori Nastaleeq', Tahoma, serif; font-size: 20px; color: #ffd54f; margin-bottom: 4px;">
-        ✨ ڈاکٹر فاروق حسین شاہ اور جیمینائی (Gemini) کی جانب سے محبتوں بھرا تحفہ تمام طلبہ و اساتذہ کے نام ✨
+        ✨ ڈاکٹر فاروق حسین شاہ اور اے آئی (AI) کے اشتراک سے محبتوں بھرا تحفہ تمام طلبہ و اساتذہ کے نام ✨
     </div>
     A Loving Academic Gift from Dr. Farooq Hussain Shah &amp; Gemini — Dedicated to All Students, Teachers &amp; Research Scholars
 </div>
@@ -2010,9 +3521,12 @@ def generate_html_interface(db):
 
 <script>
 const BRIDGE_TOKEN = {safe_js_json(BRIDGE_TOKEN)};
+const STUDIO_HTML_VERSION = {safe_js_json(STUDIO_HTML_VERSION)};
 const DB_SIGNATURE = {safe_js_json(db_sig)};
 const DB_DISPLAY_NAME = {safe_js_json(Path(DB_FILE).name)};
 const BIB_RUNTIME_JS = {safe_js_json(BIB_VIEWER_SCRIPT)};
+const DOSSIER_RUNTIME_CSS = {safe_js_json(DOSSIER_VIEWER_STYLE)};
+const DOSSIER_RUNTIME_JS = {safe_js_json(DOSSIER_VIEWER_SCRIPT)};
 let currentMode = 'all';
 let currentPage = 1;
 const PAGE_SIZE = 120;
@@ -2035,6 +3549,11 @@ let readerSpreadMode = window.innerWidth >= 980;
 let readerTheme = 'paper';
 let readerSoundEnabled = true;
 let readerIsFlipping = false;
+let readerSessionId = 0;
+let readerRenderSeq = 0;
+let readerAbortController = null;
+let prefetchAbortController = null;
+let prefetchTimer = null;
 let pdfPageCache = new Map();
 let pdfInflight = new Map();
 let touchStartX = 0;
@@ -2165,24 +3684,75 @@ function getCardMediaHtml(b) {{
     return `<img src="${{getThumbSrc(b)}}" loading="lazy" alt="Cover">`;
 }}
 
-function callLocalBridge(endpoint, paramsObj, method = "GET") {{
+function callLocalBridge(endpoint, paramsObj, method = "GET", extraOpts = {{}}) {{
     const payload = Object.assign({{}}, paramsObj || {{}});
+    const timeoutMs = (extraOpts && extraOpts.timeoutMs) ? extraOpts.timeoutMs : 0;
+    const extSignal = (extraOpts && extraOpts.signal) ? extraOpts.signal : null;
+    const ctrl = new AbortController();
+    let timerId = null;
+    let onExtAbort = null;
+    if (extSignal) {{
+        if (extSignal.aborted) {{
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            return Promise.reject(err);
+        }}
+        onExtAbort = () => ctrl.abort();
+        extSignal.addEventListener("abort", onExtAbort, {{ once: true }});
+    }}
+    if (timeoutMs > 0) {{
+        timerId = setTimeout(() => ctrl.abort(), timeoutMs);
+    }}
+    const finishTimer = () => {{
+        if (timerId) {{ clearTimeout(timerId); timerId = null; }}
+        if (extSignal && onExtAbort) {{
+            extSignal.removeEventListener("abort", onExtAbort);
+            onExtAbort = null;
+        }}
+    }};
+    let fetchPromise;
     if (method === "POST") {{
-        return fetch(`http://127.0.0.1:{LOCAL_PORT}/${{endpoint}}`, {{
+        fetchPromise = fetch(`http://127.0.0.1:{LOCAL_PORT}/${{endpoint}}`, {{
             method: "POST",
             headers: {{
                 "X-Studio-Token": BRIDGE_TOKEN,
                 "Content-Type": "application/json"
             }},
-            body: JSON.stringify(payload)
-        }}).then(r => r.json());
+            body: JSON.stringify(payload),
+            signal: ctrl.signal
+        }});
+    }} else {{
+        const qs = new URLSearchParams(payload).toString();
+        const url = `http://127.0.0.1:{LOCAL_PORT}/${{endpoint}}${{qs ? '?' + qs : ''}}`;
+        fetchPromise = fetch(url, {{
+            method: "GET",
+            headers: {{ "X-Studio-Token": BRIDGE_TOKEN }},
+            signal: ctrl.signal
+        }});
     }}
-    const qs = new URLSearchParams(payload).toString();
-    const url = `http://127.0.0.1:{LOCAL_PORT}/${{endpoint}}${{qs ? '?' + qs : ''}}`;
-    return fetch(url, {{
-        method: "GET",
-        headers: {{ "X-Studio-Token": BRIDGE_TOKEN }}
-    }}).then(r => r.json());
+    return fetchPromise.then(r => {{
+        finishTimer();
+        return r.json();
+    }}).catch(err => {{
+        finishTimer();
+        throw err;
+    }});
+}}
+
+function abortReaderRequests() {{
+    if (prefetchTimer) {{
+        clearTimeout(prefetchTimer);
+        prefetchTimer = null;
+    }}
+    if (readerAbortController) {{
+        try {{ readerAbortController.abort(); }} catch (e) {{}}
+        readerAbortController = null;
+    }}
+    if (prefetchAbortController) {{
+        try {{ prefetchAbortController.abort(); }} catch (e) {{}}
+        prefetchAbortController = null;
+    }}
+    pdfInflight.clear();
 }}
 
 function openInWindowsExplorer(id) {{
@@ -2762,22 +4332,27 @@ function updateSpreadButtonUI() {{
     if (vp) vp.classList.toggle('single-mode', !isTwoPageActive());
 }}
 
-function fetchPdfPage(pageNum) {{
-    if (!readerCurrentBook || pageNum < 1) return Promise.resolve(null);
-    if (readerTotalPdfPages > 0 && pageNum > readerTotalPdfPages) return Promise.resolve(null);
-    const key = readerCurrentBook.p + '::' + pageNum;
+function fetchPdfPage(pageNum, signal = null, bookRef = readerCurrentBook) {{
+    if (!bookRef || pageNum < 1) return Promise.resolve(null);
+    if (bookRef === readerCurrentBook && readerTotalPdfPages > 0 && pageNum > readerTotalPdfPages) return Promise.resolve(null);
+    const key = bookRef.p + '::' + pageNum;
     if (pdfPageCache.has(key)) {{
-        return Promise.resolve(pdfPageCache.get(key));
+        const cached = pdfPageCache.get(key);
+        pdfPageCache.delete(key);
+        pdfPageCache.set(key, cached);
+        return Promise.resolve(cached);
     }}
     if (pdfInflight.has(key)) {{
         return pdfInflight.get(key);
     }}
-    const p = callLocalBridge("read_page", {{ path: readerCurrentBook.p, page: pageNum }}).then(res => {{
+    const p = callLocalBridge("read_page", {{ path: bookRef.p, page: pageNum }}, "GET", {{ signal, timeoutMs: 15000 }}).then(res => {{
         pdfInflight.delete(key);
         if (res && res.status === "ok") {{
-            readerTotalPdfPages = res.total_pages;
+            if (readerCurrentBook && readerCurrentBook.p === bookRef.p) {{
+                readerTotalPdfPages = res.total_pages;
+            }}
             pdfPageCache.set(key, res);
-            if (pdfPageCache.size > 40) {{
+            if (pdfPageCache.size > 60) {{
                 const oldestKey = pdfPageCache.keys().next().value;
                 pdfPageCache.delete(oldestKey);
             }}
@@ -2792,15 +4367,36 @@ function fetchPdfPage(pageNum) {{
     return p;
 }}
 
-function prefetchAdjacentPdfPages(basePage1) {{
-    if (!readerCurrentBook || readerCurrentBook.tp !== 'pdf' || readerCurrentBook.on !== 1) return;
+function prefetchAdjacentPdfPages(basePage1, mySession, myBook) {{
+    if (!myBook || myBook.tp !== 'pdf' || myBook.on !== 1) return;
+    if (prefetchTimer) {{
+        clearTimeout(prefetchTimer);
+        prefetchTimer = null;
+    }}
+    if (prefetchAbortController) {{
+        try {{ prefetchAbortController.abort(); }} catch (e) {{}}
+    }}
+    prefetchAbortController = new AbortController();
+    const sig = prefetchAbortController.signal;
     const total = readerTotalPdfPages || 1;
-    const targets = [basePage1 + 1, basePage1 + 2, basePage1 + 3, basePage1 + 4, basePage1 - 1, basePage1 - 2];
-    targets.forEach(p => {{
-        if (p >= 1 && p <= total) {{
-            fetchPdfPage(p).catch(() => {{}});
+    const targets = isTwoPageActive()
+        ? [basePage1 + 2, basePage1 + 3, basePage1 - 1]
+        : [basePage1 + 1, basePage1 + 2, basePage1 - 1];
+
+    prefetchTimer = setTimeout(async () => {{
+        prefetchTimer = null;
+        for (const p of targets) {{
+            if (mySession !== readerSessionId || sig.aborted) return;
+            if (p < 1 || p > total) continue;
+            const k = myBook.p + '::' + p;
+            if (pdfPageCache.has(k)) continue;
+            try {{
+                await fetchPdfPage(p, sig, myBook);
+            }} catch (e) {{
+                if (e && e.name === 'AbortError') return;
+            }}
         }}
-    }});
+    }}, 150);
 }}
 
 function buildPdfHalfHtml(res) {{
@@ -2870,7 +4466,10 @@ function run3DFlipAnimation(flipVisualDir, frontHtml, backHtml, isPdfMode, onFin
     playPageFlipSound();
     readerIsFlipping = true;
 
+    let done = false;
     const cleanup = () => {{
+        if (done) return;
+        done = true;
         if (leaf.parentNode) leaf.remove();
         readerIsFlipping = false;
         onFinish();
@@ -2900,12 +4499,21 @@ function openClassicBookReader(id) {{
     const b = getBookById(id);
     if (!b) return;
 
+    readerSessionId += 1;
+    readerRenderSeq += 1;
+    abortReaderRequests();
+    const frame = document.getElementById('bookPagesFrame');
+    if (frame) frame.querySelectorAll('.flip-leaf-3d').forEach(el => el.remove());
+
     readerCurrentBook = b;
     readerZoomPercent = 100;
     areaSelectMode = false;
     readerIsFlipping = false;
-    pdfPageCache.clear();
-    pdfInflight.clear();
+
+    const leftEl = document.getElementById('bookLeftPage');
+    const rightEl = document.getElementById('bookRightPage');
+    if (leftEl) leftEl.innerHTML = `<div style="text-align:center; padding:48px 20px; color:#6d4c41; font-size:16px;">⏳ Loading <strong>${{escapeHtml(b.t)}}</strong>...</div>`;
+    if (rightEl) rightEl.innerHTML = '';
 
     const selBtn = document.getElementById('selectAreaBtn');
     if (selBtn) {{
@@ -2966,7 +4574,14 @@ function renderCurrentSpread(flipVisualDir = '') {{
     const leftEl = document.getElementById('bookLeftPage');
     const rightEl = document.getElementById('bookRightPage');
     const vp = document.getElementById('bookViewport');
-    if (!leftEl || !rightEl || !vp) return;
+    if (!leftEl || !rightEl || !vp || !readerCurrentBook) return;
+
+    const mySession = readerSessionId;
+    const mySeq = ++readerRenderSeq;
+    const myBook = readerCurrentBook;
+    abortReaderRequests();
+    readerAbortController = new AbortController();
+    const mySignal = readerAbortController.signal;
 
     const twoPage = isTwoPageActive();
     vp.classList.toggle('single-mode', !twoPage);
@@ -2989,21 +4604,26 @@ function renderCurrentSpread(flipVisualDir = '') {{
     rightEl.classList.toggle('zoomed-mode', isZoomedPdf);
 
     if (isPdf) {{
-        const promises = [fetchPdfPage(p1), p2 ? fetchPdfPage(p2) : Promise.resolve(null)];
+        const promises = [
+            fetchPdfPage(p1, mySignal, myBook),
+            p2 ? fetchPdfPage(p2, mySignal, myBook) : Promise.resolve(null)
+        ];
         Promise.all(promises).then(([res1, res2]) => {{
+            if (mySession !== readerSessionId || mySeq !== readerRenderSeq) return;
             const html1 = buildPdfHalfHtml(res1);
             const html2 = p2 ? buildPdfHalfHtml(res2) : buildPdfHalfHtml(null);
             const newLeftHtml = twoPage ? (readerIsRTL ? html2 : html1) : html1;
             const newRightHtml = twoPage ? (readerIsRTL ? html1 : html2) : '';
 
             const applyFinal = () => {{
+                if (mySession !== readerSessionId || mySeq !== readerRenderSeq) return;
                 leftEl.innerHTML = newLeftHtml;
                 rightEl.innerHTML = newRightHtml;
                 leftEl.scrollTop = 0;
                 rightEl.scrollTop = 0;
                 bindMarqueeEvents();
                 updateReaderBadgeAndSession(p1, p2, readerTotalPdfPages);
-                prefetchAdjacentPdfPages(p1);
+                prefetchAdjacentPdfPages(p1, mySession, myBook);
             }};
 
             if (flipVisualDir && oldLeftHtml) {{
@@ -3022,15 +4642,16 @@ function renderCurrentSpread(flipVisualDir = '') {{
             }} else {{
                 applyFinal();
             }}
-        }}).catch(() => {{
+        }}).catch(err => {{
+            if ((err && err.name === 'AbortError') || mySession !== readerSessionId || mySeq !== readerRenderSeq) return;
             vp.classList.add('single-mode');
             leftEl.classList.remove('zoomed-mode');
-            const pdfDirectUrl = safeUrl(readerCurrentBook.u) + `#page=${{p1}}&zoom=${{readerZoomPercent}}`;
+            const pdfDirectUrl = safeUrl(myBook.u) + `#page=${{p1}}&zoom=${{readerZoomPercent}}`;
             leftEl.innerHTML = `
                 <div style="width:100%; height:100%; display:flex; flex-direction:column;">
                     <div style="background:rgba(0,137,123,0.14); color:#00695c; padding:5px 12px; font-size:12.5px; border-radius:6px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; direction:ltr;">
                         <span>📖 <strong>Standalone Browser PDF Mode</strong> (Background Studio Bridge is offline — full book loaded directly)</span>
-                        <a href="${{safeUrl(readerCurrentBook.u)}}" target="_blank" style="color:#1565c0; font-weight:bold;">Open Full Tab ↗</a>
+                        <a href="${{safeUrl(myBook.u)}}" target="_blank" style="color:#1565c0; font-weight:bold;">Open Full Tab ↗</a>
                     </div>
                     <iframe src="${{pdfDirectUrl}}" style="width:100%; flex:1; border:none; border-radius:6px; background:#fff;"></iframe>
                 </div>`;
@@ -3153,6 +4774,16 @@ function bindMarqueeEvents() {{
 }}
 
 function closeBookReader() {{
+    readerSessionId += 1;
+    readerRenderSeq += 1;
+    abortReaderRequests();
+    readerIsFlipping = false;
+    const frame = document.getElementById('bookPagesFrame');
+    if (frame) frame.querySelectorAll('.flip-leaf-3d').forEach(el => el.remove());
+    const leftEl = document.getElementById('bookLeftPage');
+    const rightEl = document.getElementById('bookRightPage');
+    if (leftEl) leftEl.innerHTML = '';
+    if (rightEl) rightEl.innerHTML = '';
     document.getElementById('bookReaderOverlay').classList.remove('open');
     document.getElementById('readerQuoteBox').classList.remove('open');
 }}
@@ -3598,12 +5229,14 @@ function exportSelectedList() {{
    ============================================================================ */
 function saveReadingSession(book, pageNum) {{
     if (!book) return;
-    localStorage.setItem("bookmark_" + book.p, String(pageNum));
-    localStorage.setItem("drfarooq_last_read", JSON.stringify({{
-        path: book.p,
-        title: book.t,
-        page: pageNum
-    }}));
+    try {{
+        localStorage.setItem("bookmark_" + book.p, String(pageNum));
+        localStorage.setItem("drfarooq_last_read", JSON.stringify({{
+            path: book.p,
+            title: book.t,
+            page: pageNum
+        }}));
+    }} catch (e) {{}}
     updateResumeButtonUI();
 }}
 
@@ -3705,44 +5338,61 @@ function resetAllFilters() {{
     resetAndFilter(1);
     window.scrollTo({{ top: 0, behavior: 'smooth' }});
 }}
-function openConcordanceModal() {{
-    const m = document.getElementById('concordanceModal');
-    if (m) {{
-        document.getElementById('concStatusMsg').innerText = '';
-        m.classList.add('open');
-        setTimeout(() => document.getElementById('concTermsInput').focus(), 60);
+{CONCORDANCE_MODAL_SCRIPT}
+
+async function syncAndReloadLibrary(isAuto = false) {{
+    const bar = document.getElementById('liveSyncBar');
+    const txt = document.getElementById('liveSyncText');
+    const btn = document.getElementById('liveSyncBtn');
+    if (bar) bar.style.display = 'flex';
+    if (txt) txt.innerText = isAuto ? '⚡ Active database changed — syncing HTML automatically...' : '⚡ Syncing active database with HTML...';
+    if (btn) btn.disabled = true;
+    try {{
+        const res = await callLocalBridge('rebuild_html', {{}}, 'POST', {{ timeoutMs: 30000 }});
+        if (res && res.status === 'ok') {{
+            try {{
+                sessionStorage.setItem('drfarooq_last_synced_target', `${{res.db_name || ''}}::${{res.db_count || 0}}::${{STUDIO_HTML_VERSION}}`);
+            }} catch (e) {{}}
+            if (txt) txt.innerText = '✅ Synced! Reloading library...';
+            setTimeout(() => window.location.reload(), 250);
+        }} else {{
+            if (btn) btn.disabled = false;
+            if (txt) txt.innerText = '⚠️ Auto-sync failed: ' + ((res && res.message) || 'Unknown error');
+        }}
+    }} catch (err) {{
+        if (btn) btn.disabled = false;
+        if (txt) txt.innerText = '⚠️ Keep Dr. Farooq Research Studio open in background and click Sync Now.';
     }}
 }}
 
-function submitWebConcordance() {{
-    const terms = (document.getElementById('concTermsInput').value || '').trim();
-    const filter = (document.getElementById('concFilterInput').value || '').trim();
-    const liveOcr = document.getElementById('concLiveOcrCb').checked ? '1' : '0';
-    const statusEl = document.getElementById('concStatusMsg');
-    const btn = document.getElementById('concRunBtn');
-    if (!terms) {{
-        statusEl.innerText = '⚠️ Please enter at least one concept or thinker.';
-        return;
-    }}
-    btn.disabled = true;
-    statusEl.innerText = '⏳ Searching across your library & compiling Knowledge Graph... Please wait...';
-    callLocalBridge('run_concordance', {{ terms: terms, filter: filter, live_ocr: liveOcr }}, 'POST').then(res => {{
-        btn.disabled = false;
-        if (res.status === 'ok') {{
-            statusEl.innerText = `✅ Found ${{res.count}} citations! Opening Knowledge Graph Dossier...`;
-            setTimeout(() => document.getElementById('concordanceModal').classList.remove('open'), 900);
-        }} else {{
-            statusEl.innerText = '❌ ' + (res.message || 'Could not run concordance.');
+function checkBridgeSync() {{
+    callLocalBridge('ping', {{}}, 'GET', {{ timeoutMs: 1800 }}).then(res => {{
+        if (!res || res.status !== 'ok') return;
+        const liveSig = `${{res.db_name || ''}}::${{res.db_count || 0}}`;
+        const mismatch = (liveSig !== DB_SIGNATURE) || !!res.html_stale;
+        if (!mismatch) {{
+            try {{ sessionStorage.removeItem('drfarooq_last_synced_target'); }} catch (e) {{}}
+            return;
         }}
-    }}).catch(() => {{
-        btn.disabled = false;
-        statusEl.innerText = '⚠️ Keep Dr. Farooq Research Studio running in background to scan full PDF texts.';
-    }});
+        const bar = document.getElementById('liveSyncBar');
+        const txt = document.getElementById('liveSyncText');
+        if (bar) bar.style.display = 'flex';
+        if (txt) txt.innerText = `🔄 Active DB (${{res.db_name}}, ${{(res.db_count || 0).toLocaleString()}} items) differs from loaded HTML (${{DB_SIGNATURE}}).`;
+        const targetKey = `${{liveSig}}::${{STUDIO_HTML_VERSION}}`;
+        let alreadySynced = false;
+        try {{
+            alreadySynced = sessionStorage.getItem('drfarooq_last_synced_target') === targetKey;
+        }} catch (e) {{}}
+        if (!alreadySynced && (res.db_count || 0) > 0) {{
+            syncAndReloadLibrary(true);
+        }}
+    }}).catch(() => {{}});
 }}
 
 window.addEventListener('DOMContentLoaded', () => {{
     try {{
         initLibrary();
+        checkBridgeSync();
     }} catch (err) {{
         console.error(err);
         const st = document.getElementById('statsTitle');
@@ -3754,9 +5404,10 @@ window.addEventListener('DOMContentLoaded', () => {{
 </html>"""
 
     global HTML_OUTPUT
-    HTML_OUTPUT = out_dir / "My_Ultimate_Library.html"
-    with open(HTML_OUTPUT, "w", encoding="utf-8") as f:
-        f.write(html_content)
+    with HTML_BUILD_LOCK:
+        HTML_OUTPUT = out_dir / "My_Ultimate_Library.html"
+        with open(HTML_OUTPUT, "w", encoding="utf-8") as f:
+            f.write(html_content)
 
 
 def choose_folder_dialog(title_text="Select Folder"):
@@ -3826,8 +5477,10 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
         token = self.headers.get("X-Studio-Token", "")
         if not token:
             return False
+        if hmac.compare_digest(token, BRIDGE_TOKEN):
+            return True
         active_token = get_or_create_bridge_token()
-        return hmac.compare_digest(token, active_token) or hmac.compare_digest(token, BRIDGE_TOKEN)
+        return hmac.compare_digest(token, active_token)
 
     def _parse_post_params(self, parsed):
         raw_len = self.headers.get("Content-Length", "0")
@@ -3848,7 +5501,10 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(body_data, dict):
                     return None, (400, "JSON body must be an object.")
                 for k, v in body_data.items():
-                    out[str(k)] = "" if v is None else str(v)
+                    if isinstance(v, list):
+                        out[str(k)] = [str(item) for item in v if item is not None]
+                    else:
+                        out[str(k)] = "" if v is None else str(v)
             except Exception:
                 return None, (400, "Invalid JSON request body.")
         return out, None
@@ -3873,9 +5529,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
         target_path = post_params.get("path", "")
 
         if parsed.path == "/cut_file":
-            db = load_database()
-            db_key = find_authorized_db_key(target_path, db)
-            if not db_key:
+            if not DB_INDEX.find_key(target_path):
                 self.send_json(403, {"status": "error", "message": "Forbidden: file is not indexed in the active database."})
                 return
             if not target_path or not os.path.isfile(target_path):
@@ -3899,7 +5553,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 PDF_CACHE.invalidate_path(target_path)
                 shutil.move(target_path, new_path)
                 db = load_database()
-                active_key = find_authorized_db_key(target_path, db) or db_key
+                active_key = find_authorized_db_key(target_path, db)
                 if active_key in db:
                     entry = db.pop(active_key)
                     entry["path"] = new_path
@@ -3917,9 +5571,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(500, {"status": "error", "message": str(e)})
 
         elif parsed.path == "/delete_file":
-            db = load_database()
-            db_key = find_authorized_db_key(target_path, db)
-            if not db_key:
+            if not DB_INDEX.find_key(target_path):
                 self.send_json(403, {"status": "error", "message": "Forbidden: file is not indexed in the active database."})
                 return
             if not target_path or not os.path.isfile(target_path):
@@ -3936,7 +5588,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                     counter += 1
                 shutil.move(target_path, str(dest_path))
                 db = load_database()
-                active_key = find_authorized_db_key(target_path, db) or db_key
+                active_key = find_authorized_db_key(target_path, db)
                 if active_key in db:
                     db.pop(active_key)
                     save_database(db)
@@ -3949,6 +5601,9 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
             tag_txt = post_params.get("tag", "")
             if not target_path:
                 self.send_json(400, {"status": "error", "message": "Missing file path."})
+                return
+            if not DB_INDEX.find_key(target_path):
+                self.send_json(403, {"status": "error", "message": "Forbidden: file is not indexed in the active database."})
                 return
             try:
                 db = load_database()
@@ -3967,12 +5622,52 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
             raw_terms = post_params.get("terms", "")
             folder_kw = post_params.get("filter", "")
             live_ocr = str(post_params.get("live_ocr", "0")).lower() in ("1", "true")
-            terms = [t.strip() for t in raw_terms.split(",") if t.strip()]
+            mode = str(post_params.get("mode", "balanced") or "balanced").lower()
+            if mode not in {"fast", "balanced", "deep"}:
+                mode = "balanced"
+            try:
+                max_pages = max(1, min(1000, int(post_params.get("max_pages", "40") or 40)))
+            except (TypeError, ValueError):
+                max_pages = 40
+            raw_paths = post_params.get("paths")
+            validated_paths = None
+            if isinstance(raw_paths, list) and raw_paths:
+                validated_paths = []
+                seen_vp = set()
+                for cand in raw_paths[:500]:
+                    cand_s = str(cand or "").strip()
+                    if cand_s and cand_s not in seen_vp and DB_INDEX.find_key(cand_s):
+                        seen_vp.add(cand_s)
+                        validated_paths.append(cand_s)
+            is_async = str(post_params.get("async", "0")).lower() in ("1", "true")
+            terms = [t.strip() for t in re.split(r"[,،]+", str(raw_terms)) if t.strip()]
             if not terms:
                 self.send_json(400, {"status": "error", "message": "Please enter at least one concept or term."})
                 return
+            if DB_INDEX.get_stats()["total"] == 0:
+                self.send_json(404, {"status": "error", "message": "Database is empty."})
+                return
+            if is_async:
+                state = start_concordance_job(
+                    terms,
+                    folder_kw=folder_kw,
+                    allow_live_ocr=live_ocr,
+                    mode=mode,
+                    max_pages_per_pdf=max_pages,
+                    target_paths=validated_paths,
+                    open_browser=True,
+                )
+                self.send_json(200, state)
+                return
             try:
-                count, dossier_uri = execute_concordance_search(terms, folder_kw, allow_live_ocr=live_ocr)
+                count, dossier_uri = execute_concordance_search(
+                    terms,
+                    folder_kw,
+                    allow_live_ocr=live_ocr,
+                    mode=mode,
+                    max_pages_per_pdf=max_pages,
+                    target_paths=validated_paths,
+                )
                 if dossier_uri is None:
                     self.send_json(404, {"status": "error", "message": "Database is empty."})
                     return
@@ -3981,11 +5676,41 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_json(500, {"status": "error", "message": str(e)})
 
+        elif parsed.path == "/cancel_concordance":
+            self.send_json(200, cancel_concordance_job())
+
+        elif parsed.path == "/rebuild_html":
+            try:
+                db = load_database()
+                generate_html_interface(db)
+                db.clear()
+                stats = DB_INDEX.get_stats()
+                self.send_json(200, {
+                    "status": "ok",
+                    "db_name": Path(DB_FILE).name,
+                    "db_count": int(stats.get("total", 0)),
+                    "url": path_to_file_uri(HTML_OUTPUT),
+                })
+            except Exception as e:
+                self.send_json(500, {"status": "error", "message": str(e)})
+
         elif parsed.path == "/ping":
-            self.send_json(200, {"status": "ok", "version": __version__, "db": str(DB_FILE)})
+            self.send_json(200, self._ping_payload())
 
         else:
             self.send_json(404, {"status": "error", "message": "Endpoint not found."})
+
+    def _ping_payload(self):
+        stats = DB_INDEX.get_stats()
+        return {
+            "status": "ok",
+            "version": __version__,
+            "html_version": STUDIO_HTML_VERSION,
+            "db": str(DB_FILE),
+            "db_name": Path(DB_FILE).name,
+            "db_count": int(stats.get("total", 0)),
+            "html_stale": is_html_interface_stale(),
+        }
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -3995,14 +5720,17 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/ping":
-            self.send_json(200, {"status": "ok", "version": __version__, "db": str(DB_FILE)})
+            self.send_json(200, self._ping_payload())
+            return
+
+        if parsed.path == "/concordance_status":
+            self.send_json(200, get_concordance_status())
             return
 
         target_path = params.get("path", [""])[0]
 
         if parsed.path == "/open_folder":
-            db = load_database()
-            if not find_authorized_db_key(target_path, db):
+            if not DB_INDEX.find_key(target_path):
                 self.send_json(403, {"status": "error", "message": "Forbidden: file is not indexed in the active database."})
                 return
             if target_path and os.path.isfile(target_path):
@@ -4012,8 +5740,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(404, {"status": "error", "message": "File not found."})
 
         elif parsed.path == "/read_page":
-            db = load_database()
-            if not find_authorized_db_key(target_path, db):
+            if not DB_INDEX.find_key(target_path):
                 self.send_json(403, {"status": "error", "message": "Forbidden: file is not indexed in the active database."})
                 return
             if Path(target_path).suffix.lower() != ".pdf":
@@ -4038,8 +5765,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(500, {"status": "error", "message": str(e)})
 
         elif parsed.path == "/extract_page_text":
-            db = load_database()
-            if not find_authorized_db_key(target_path, db):
+            if not DB_INDEX.find_key(target_path):
                 self.send_json(403, {"status": "error", "text": "", "message": "Forbidden: file is not indexed in the active database."})
                 return
             if Path(target_path).suffix.lower() != ".pdf":
@@ -4064,8 +5790,7 @@ class StudioBridgeHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(500, {"status": "error", "text": str(e)})
 
         elif parsed.path == "/crop_ocr_area":
-            db = load_database()
-            if not find_authorized_db_key(target_path, db):
+            if not DB_INDEX.find_key(target_path):
                 self.send_json(403, {"status": "error", "message": "Forbidden: file is not indexed in the active database."})
                 return
             if Path(target_path).suffix.lower() != ".pdf":
@@ -4155,276 +5880,452 @@ def get_page_text_hybrid(doc, page_idx, full_path, ocr_cache, allow_live_ocr=Fal
     return "", "scanned_empty"
 
 
-def extract_context_windows(text, term, window=180):
+def extract_context_windows(text, term, window=180, compiled_pattern=None, max_snippets=3):
+    if not text:
+        return []
     snippets = []
     clean_text = re.sub(r"\s+", " ", text)
-    pattern = re.compile(re.escape(term), re.IGNORECASE)
+    pattern = compiled_pattern if compiled_pattern is not None else re.compile(re.escape(term), re.IGNORECASE)
     for match in pattern.finditer(clean_text):
         start = max(0, match.start() - window)
         end = min(len(clean_text), match.end() + window)
         prefix = "..." if start > 0 else ""
         suffix = "..." if end < len(clean_text) else ""
         snippets.append(prefix + clean_text[start:end] + suffix)
-        if len(snippets) >= 3:
+        if len(snippets) >= max_snippets:
             break
     return snippets
 
 
-def execute_concordance_search(terms, folder_kw="", allow_live_ocr=False, log_cb=None):
+_CONCORDANCE_LOCK = threading.Lock()
+_CONCORDANCE_CANCEL = threading.Event()
+_CONCORDANCE_STATE = {
+    "running": False,
+    "job_id": 0,
+    "status": "idle",
+    "processed": 0,
+    "total": 0,
+    "current_title": "",
+    "count": 0,
+    "url": "",
+    "error": "",
+    "cancelled": False,
+    "mode": "balanced",
+}
+
+
+def get_concordance_status() -> dict:
+    with _CONCORDANCE_LOCK:
+        return dict(_CONCORDANCE_STATE)
+
+
+def cancel_concordance_job() -> dict:
+    with _CONCORDANCE_LOCK:
+        _CONCORDANCE_CANCEL.set()
+        if _CONCORDANCE_STATE["running"]:
+            _CONCORDANCE_STATE["cancelled"] = True
+            _CONCORDANCE_STATE["status"] = "cancelling"
+        return dict(_CONCORDANCE_STATE)
+
+
+def start_concordance_job(
+    terms,
+    folder_kw="",
+    allow_live_ocr=False,
+    mode="balanced",
+    max_pages_per_pdf=40,
+    target_paths=None,
+    open_browser=True,
+    log_cb=None,
+) -> dict:
+    global _CONCORDANCE_CANCEL
+    with _CONCORDANCE_LOCK:
+        _CONCORDANCE_CANCEL.set()
+        cancel_ev = threading.Event()
+        _CONCORDANCE_CANCEL = cancel_ev
+        job_id = int(_CONCORDANCE_STATE.get("job_id", 0)) + 1
+        _CONCORDANCE_STATE.update({
+            "running": True,
+            "job_id": job_id,
+            "status": "running",
+            "processed": 0,
+            "total": 0,
+            "current_title": "Preparing search...",
+            "count": 0,
+            "url": "",
+            "error": "",
+            "cancelled": False,
+            "mode": str(mode or "balanced"),
+        })
+        snapshot = dict(_CONCORDANCE_STATE)
+
+    def _on_progress(processed: int, total: int, title: str):
+        with _CONCORDANCE_LOCK:
+            if _CONCORDANCE_STATE.get("job_id") == job_id:
+                _CONCORDANCE_STATE["processed"] = int(processed)
+                _CONCORDANCE_STATE["total"] = int(total)
+                _CONCORDANCE_STATE["current_title"] = str(title or "")[:90]
+
+    def _worker():
+        try:
+            count, dossier_uri = execute_concordance_search(
+                terms,
+                folder_kw=folder_kw,
+                allow_live_ocr=allow_live_ocr,
+                log_cb=log_cb,
+                mode=mode,
+                max_pages_per_pdf=max_pages_per_pdf,
+                target_paths=target_paths,
+                cancel_event=cancel_ev,
+                progress_cb=_on_progress,
+            )
+            was_cancelled = cancel_ev.is_set()
+            with _CONCORDANCE_LOCK:
+                if _CONCORDANCE_STATE.get("job_id") == job_id:
+                    _CONCORDANCE_STATE["running"] = False
+                    _CONCORDANCE_STATE["cancelled"] = was_cancelled
+                    _CONCORDANCE_STATE["count"] = int(count)
+                    _CONCORDANCE_STATE["url"] = dossier_uri or ""
+                    if dossier_uri is None:
+                        _CONCORDANCE_STATE["status"] = "error"
+                        _CONCORDANCE_STATE["error"] = "Database is empty."
+                    elif was_cancelled:
+                        _CONCORDANCE_STATE["status"] = "cancelled"
+                    else:
+                        _CONCORDANCE_STATE["status"] = "done"
+            if open_browser and dossier_uri and not was_cancelled:
+                webbrowser.open(dossier_uri)
+        except Exception as exc:
+            with _CONCORDANCE_LOCK:
+                if _CONCORDANCE_STATE.get("job_id") == job_id:
+                    _CONCORDANCE_STATE["running"] = False
+                    _CONCORDANCE_STATE["status"] = "error"
+                    _CONCORDANCE_STATE["error"] = str(exc)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return snapshot
+
+
+def execute_concordance_search(
+    terms,
+    folder_kw="",
+    allow_live_ocr=False,
+    log_cb=None,
+    mode="balanced",
+    max_pages_per_pdf=40,
+    target_paths=None,
+    cancel_event=None,
+    progress_cb=None,
+):
+    clean_terms = []
+    seen_terms = set()
+    for t in (terms or []):
+        ts = str(t or "").strip()
+        if ts and ts.casefold() not in seen_terms:
+            seen_terms.add(ts.casefold())
+            clean_terms.append(ts)
+    if not clean_terms:
+        return 0, None
+
     db = load_database()
     if not db:
         return 0, None
+
+    mode_norm = str(mode or "balanced").lower()
+    if mode_norm not in {"fast", "balanced", "deep"}:
+        mode_norm = "balanced"
+
+    started_at = time.monotonic()
     ocr_cache = load_database(OCR_CACHE_FILE)
     ocr_dirty = False
     if log_cb:
-        log_cb(f"Mapping concepts: {', '.join(terms)} ...")
-    records = []
-    term_counts = {t: 0 for t in terms}
-    co_occ = {}
-    kw = (folder_kw or "").strip().lower()
+        log_cb(f"[{mode_norm.upper()}] Mapping concepts: {', '.join(clean_terms)} ...")
 
+    combined_rx = re.compile("|".join(re.escape(t) for t in clean_terms), re.IGNORECASE)
+    term_patterns = [(t, re.compile(re.escape(t), re.IGNORECASE)) for t in clean_terms]
+
+    # Resolve candidate documents cleanly before scanning
+    kw = (folder_kw or "").strip().lower()
+    allowed_norm_paths = None
+    if target_paths:
+        allowed_norm_paths = set()
+        for tp in target_paths:
+            tps = str(tp or "").strip()
+            if not tps:
+                continue
+            allowed_norm_paths.add(os.path.normcase(tps))
+            try:
+                allowed_norm_paths.add(os.path.normcase(os.path.realpath(tps)))
+            except OSError:
+                pass
+
+    candidates = []
     for path, info in db.items():
+        if not isinstance(info, dict):
+            continue
         ext = os.path.splitext(path)[1].lower()
-        if ext not in {".pdf", ".docx", ".pptx", ".txt", ".md"} or not os.path.exists(path):
+        if mode_norm != "fast" and ext not in {".pdf", ".docx", ".pptx", ".txt", ".md"}:
             continue
-        if kw and kw not in path.lower() and kw not in info.get("title", "").lower():
+        if allowed_norm_paths is not None:
+            norm_p = os.path.normcase(path)
+            if norm_p not in allowed_norm_paths:
+                try:
+                    real_p = os.path.normcase(os.path.realpath(path))
+                except OSError:
+                    real_p = norm_p
+                if real_p not in allowed_norm_paths:
+                    continue
+        if kw:
+            hay = f"{path} {info.get('title', '')} {info.get('folder', '')}".lower()
+            if kw not in hay:
+                continue
+        if mode_norm != "fast" and not os.path.exists(path):
             continue
+        candidates.append((path, info, ext))
+
+    # Index cached OCR text once by path so fast/balanced modes avoid per-page cache misses
+    ocr_by_path = {}
+    if isinstance(ocr_cache, dict) and ocr_cache:
+        for ck, cval in ocr_cache.items():
+            if not isinstance(cval, str) or not cval.strip() or "::p" not in str(ck):
+                continue
+            doc_p, _, page_s = str(ck).rpartition("::p")
+            try:
+                p_num = int(page_s)
+            except ValueError:
+                continue
+            ocr_by_path.setdefault(os.path.normcase(doc_p), []).append((p_num, cval))
+        for p_list in ocr_by_path.values():
+            p_list.sort(key=lambda pair: pair[0])
+
+    records = []
+    term_counts = {t: 0 for t in clean_terms}
+    co_occ = {}
+    edge_books = {}
+    matched_book_paths = set()
+    total_candidates = len(candidates)
+    scanned_count = 0
+    cancelled = False
+    per_book_term_cap = 15 if mode_norm != "deep" else 30
+    pdf_batch_size = 12
+
+    if progress_cb:
+        progress_cb(0, total_candidates, "Starting...")
+
+    def _add_matches(text_val, page_label, rec_mode, url_val, title_val, folder_val, dt_val, path_val, found_set, book_term_hits):
+        if not text_val or not combined_rx.search(text_val):
+            return
+        for t, pat in term_patterns:
+            snips = extract_context_windows(text_val, t, compiled_pattern=pat)
+            if not snips:
+                continue
+            term_counts[t] += len(snips)
+            found_set.add(t)
+            already = book_term_hits.get(t, 0)
+            for sn in snips:
+                if already >= per_book_term_cap or len(records) >= 2000:
+                    break
+                records.append({
+                    "term": t,
+                    "title": title_val,
+                    "folder": folder_val,
+                    "date": dt_val,
+                    "path": path_val,
+                    "url": url_val,
+                    "page": page_label,
+                    "mode": rec_mode,
+                    "snippet": sn,
+                })
+                already += 1
+            book_term_hits[t] = already
+
+    for idx, (path, info, ext) in enumerate(candidates, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+
         title = info.get("title", os.path.basename(path))
         folder = info.get("folder", "Root")
         _, _, full_dt = format_timestamp_parts(info.get("mtime"))
         found_in_doc = set()
+        book_term_hits = {}
+        scanned_count = idx
+
+        if progress_cb and (idx == 1 or idx % 5 == 0 or idx == total_candidates):
+            progress_cb(idx, total_candidates, title)
 
         try:
             file_uri = path_to_file_uri(path)
-            if ext == ".pdf":
-                with MUPDF_LOCK, pymupdf.open(path) as doc:
-                    for p_idx in range(len(doc)):
-                        p_txt, mode = get_page_text_hybrid(doc, p_idx, path, ocr_cache, allow_live_ocr, page_limit=15)
-                        if mode == "ocr_live":
-                            ocr_dirty = True
-                        if not p_txt:
-                            continue
-                        for t in terms:
-                            if re.search(re.escape(t), p_txt, re.IGNORECASE):
-                                snips = extract_context_windows(p_txt, t)
-                                if snips:
-                                    term_counts[t] += len(snips)
-                                    found_in_doc.add(t)
-                                    for sn in snips:
-                                        records.append({
-                                            "term": t, "title": title, "folder": folder, "date": full_dt,
-                                            "path": path, "url": f"{file_uri}#page={p_idx + 1}",
-                                            "page": p_idx + 1, "mode": mode, "snippet": sn,
-                                        })
-            elif ext == ".docx" and HAS_DOCX:
-                d = docx.Document(path)
-                txt = "\n".join(p.text for p in d.paragraphs)
-                for t in terms:
-                    snips = extract_context_windows(txt, t)
-                    if snips:
-                        term_counts[t] += len(snips)
-                        found_in_doc.add(t)
-                        for sn in snips:
-                            records.append({
-                                "term": t, "title": title, "folder": folder, "date": full_dt,
-                                "path": path, "url": file_uri,
-                                "page": "Word", "mode": "docx", "snippet": sn,
-                            })
-            elif ext == ".pptx" and HAS_PPTX:
-                prs = pptx.Presentation(path)
-                for s_idx, slide in enumerate(prs.slides, 1):
-                    s_txt = "\n".join(
-                        sh.text.strip() for sh in slide.shapes if hasattr(sh, "text") and sh.text.strip()
-                    )
-                    if not s_txt:
-                        continue
-                    for t in terms:
-                        snips = extract_context_windows(s_txt, t)
-                        if snips:
-                            term_counts[t] += len(snips)
-                            found_in_doc.add(t)
-                            for sn in snips:
-                                records.append({
-                                    "term": t, "title": title, "folder": folder, "date": full_dt,
-                                    "path": path, "url": file_uri,
-                                    "page": f"Slide {s_idx}", "mode": "pptx", "snippet": sn,
-                                })
-            elif ext in {".txt", ".md"}:
-                with open(path, "r", encoding="utf-8", errors="ignore") as tf:
-                    txt = tf.read()
-                for t in terms:
-                    snips = extract_context_windows(txt, t)
-                    if snips:
-                        term_counts[t] += len(snips)
-                        found_in_doc.add(t)
-                        for sn in snips:
-                            records.append({
-                                "term": t, "title": title, "folder": folder, "date": full_dt,
-                                "path": path, "url": file_uri,
-                                "page": ext.upper(), "mode": "text", "snippet": sn,
-                            })
+            if mode_norm == "fast":
+                meta_text = "\n".join(
+                    str(x) for x in (title, folder, info.get("tag", ""), info.get("note", ""), info.get("snippet", "")) if x
+                )
+                _add_matches(meta_text, "Metadata", "metadata", file_uri, title, folder, full_dt, path, found_in_doc, book_term_hits)
+                for p_num, o_txt in ocr_by_path.get(os.path.normcase(path), []):
+                    _add_matches(o_txt, p_num, "ocr_cached", f"{file_uri}#page={p_num}", title, folder, full_dt, path, found_in_doc, book_term_hits)
+            else:
+                meta_notes = "\n".join(str(x) for x in (info.get("tag", ""), info.get("note", "")) if x)
+                if meta_notes:
+                    _add_matches(meta_notes, "Note", "metadata", file_uri, title, folder, full_dt, path, found_in_doc, book_term_hits)
+
+                if ext == ".pdf":
+                    with MUPDF_LOCK, pymupdf.open(path) as doc:
+                        doc_len = len(doc)
+                    page_cap = doc_len if mode_norm == "deep" else min(doc_len, max(1, int(max_pages_per_pdf or 40)))
+                    ocr_lim = page_cap if mode_norm == "deep" else 15
+
+                    for batch_start in range(0, page_cap, pdf_batch_size):
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                        batch_end = min(page_cap, batch_start + pdf_batch_size)
+                        with MUPDF_LOCK, pymupdf.open(path) as doc:
+                            for p_idx in range(batch_start, min(batch_end, len(doc))):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    cancelled = True
+                                    break
+                                p_txt, txt_mode = get_page_text_hybrid(doc, p_idx, path, ocr_cache, allow_live_ocr, page_limit=ocr_lim)
+                                if txt_mode == "ocr_live":
+                                    ocr_dirty = True
+                                if p_txt:
+                                    _add_matches(
+                                        p_txt, p_idx + 1, txt_mode, f"{file_uri}#page={p_idx + 1}",
+                                        title, folder, full_dt, path, found_in_doc, book_term_hits,
+                                    )
+                        if cancelled:
+                            break
+                elif ext == ".docx" and HAS_DOCX:
+                    d = docx.Document(path)
+                    txt = "\n".join(p.text for p in d.paragraphs)
+                    _add_matches(txt, "Word", "docx", file_uri, title, folder, full_dt, path, found_in_doc, book_term_hits)
+                elif ext == ".pptx" and HAS_PPTX:
+                    prs = pptx.Presentation(path)
+                    for s_idx, slide in enumerate(prs.slides, 1):
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                        s_txt = "\n".join(
+                            sh.text.strip() for sh in slide.shapes if hasattr(sh, "text") and sh.text.strip()
+                        )
+                        if s_txt:
+                            _add_matches(s_txt, f"Slide {s_idx}", "pptx", file_uri, title, folder, full_dt, path, found_in_doc, book_term_hits)
+                elif ext in {".txt", ".md"}:
+                    with open(path, "r", encoding="utf-8", errors="ignore") as tf:
+                        txt = tf.read()
+                    _add_matches(txt, ext.upper(), "text", file_uri, title, folder, full_dt, path, found_in_doc, book_term_hits)
         except Exception:
             continue
 
-        fl = sorted(list(found_in_doc))
+        if found_in_doc:
+            matched_book_paths.add(path)
+        fl = sorted(found_in_doc)
         for i in range(len(fl)):
             for j in range(i + 1, len(fl)):
-                co_occ[(fl[i], fl[j])] = co_occ.get((fl[i], fl[j]), 0) + 1
+                edge_key = (fl[i], fl[j])
+                co_occ[edge_key] = co_occ.get(edge_key, 0) + 1
+                blist = edge_books.setdefault(edge_key, [])
+                if len(blist) < 25:
+                    blist.append({"title": title, "path": path})
+
+        if cancelled:
+            break
 
     if ocr_dirty:
         save_database(ocr_cache, OCR_CACHE_FILE)
-    build_research_dossier_html(terms, term_counts, co_occ, records)
+
+    meta = {
+        "mode": mode_norm,
+        "filter": folder_kw or "",
+        "docs_scanned": scanned_count,
+        "docs_total": total_candidates,
+        "matched_books": len(matched_book_paths),
+        "elapsed_sec": round(time.monotonic() - started_at, 2),
+        "cancelled": bool(cancelled),
+        "built_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "max_pages_per_pdf": int(max_pages_per_pdf) if mode_norm == "balanced" else 0,
+    }
+    build_research_dossier_html(clean_terms, term_counts, co_occ, records, edge_books=edge_books, meta=meta)
     return len(records), path_to_file_uri(DOSSIER_OUTPUT)
 
 
-def build_research_dossier_html(terms, term_counts, co_occurrence, records):
-    nodes = [{"id": t, "count": term_counts[t]} for t in terms]
-    edges = [{"source": k[0], "target": k[1], "weight": v} for k, v in co_occurrence.items()]
-    graph_json = safe_js_json({"nodes": nodes, "edges": edges})
-    records_json = safe_js_json(records[:1500])
+def build_research_dossier_html(terms, term_counts, co_occurrence, records, edge_books=None, meta=None):
+    nodes = [{"id": t, "count": term_counts.get(t, 0)} for t in terms]
+    eb_map = edge_books or {}
+    edges = [
+        {
+            "source": k[0],
+            "target": k[1],
+            "weight": v,
+            "books": eb_map.get(k, [])[:25],
+        }
+        for k, v in co_occurrence.items()
+    ]
+    payload = {
+        "graph": {"nodes": nodes, "edges": edges},
+        "citations": list(records[:2000]),
+        "meta": meta or {},
+    }
+    dossier_json = safe_js_json(payload)
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';">
-<title>Conceptual Concordance & Knowledge Graph — Research Dossier</title>
+<title>Conceptual Concordance &amp; Knowledge Graph — Research Dossier</title>
 <style>
-    body {{ font-family: 'Segoe UI', Tahoma, 'Jameel Noori Nastaleeq', sans-serif; background: #0d1015; color: #e4e6eb; margin: 0; padding: 20px; }}
-    .header {{ background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 20px; text-align: center; margin-bottom: 20px; }}
-    h1 {{ margin: 0 0 8px 0; color: #58a6ff; font-size: 24px; }}
-    .gift {{ color: #ffd54f; font-size: 15px; margin-bottom: 6px; }}
-    .layout {{ display: grid; grid-template-columns: 1fr 1.35fr; gap: 20px; align-items: start; }}
-    @media (max-width: 950px) {{ .layout {{ grid-template-columns: 1fr; }} }}
-    .panel {{ background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 18px; }}
-    h2 {{ margin-top: 0; color: #4db6ac; border-bottom: 1px solid #21262d; padding-bottom: 8px; font-size: 19px; }}
-    canvas {{ width: 100%; height: 380px; background: #090c10; border-radius: 10px; border: 1px solid #21262d; }}
-    .badge {{ display: inline-block; background: #1f6feb; color: #fff; padding: 3px 10px; border-radius: 15px; font-size: 13px; margin: 3px; }}
-    .filter-bar {{ display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }}
-    input, select {{ background: #0d1117; border: 1px solid #30363d; color: #fff; padding: 8px 14px; border-radius: 20px; font-family: inherit; font-size: 14px; }}
-    .card {{ background: #0d1117; border: 1px solid #21262d; border-left: 4px solid #58a6ff; border-radius: 8px; padding: 14px; margin-bottom: 14px; }}
-    .card-meta {{ font-size: 13px; color: #8b949e; margin-bottom: 6px; display: flex; justify-content: space-between; flex-wrap: wrap; }}
-    .snippet {{ font-size: 15.5px; line-height: 1.8; color: #c9d1d9; direction: auto; }}
-    mark {{ background: #d29922; color: #000; padding: 0 4px; border-radius: 3px; font-weight: bold; }}
-    a.open-link {{ color: #58a6ff; text-decoration: none; font-weight: bold; }}
+{DOSSIER_VIEWER_STYLE}
 </style>
 </head>
 <body>
 <div class="header">
-    <h1>🧠 Conceptual Concordance & Interactive Knowledge Graph</h1>
-    <div class="gift">✨ A Loving Gift from <strong>Dr. Farooq Hussain Shah</strong> & <strong>Gemini</strong> to All Students & Scholars ✨</div>
-    <div style="color:#8b949e; font-size:13.5px;">Total Citations Compiled: {len(records)}</div>
-    <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap; margin-top:12px;">
-        <button style="background:#00897b; color:#fff; border:none; padding:8px 16px; border-radius:20px; font-weight:bold; cursor:pointer;" onclick="window.print()">🖨️ Print / Save PDF</button>
-        <button style="background:#1565c0; color:#fff; border:none; padding:8px 16px; border-radius:20px; font-weight:bold; cursor:pointer;" onclick="copyDossierText()">📋 Copy All Citations</button>
-        <button style="background:#4527a0; color:#fff; border:none; padding:8px 16px; border-radius:20px; font-weight:bold; cursor:pointer;" onclick="downloadDossierWord()">📘 Download MS Word (.doc)</button>
+    <h1>🧠 Conceptual Concordance &amp; Interactive Knowledge Graph</h1>
+    <div class="gift">✨ A Loving Gift from <strong>Dr. Farooq Hussain Shah</strong> &amp; <strong>Gemini</strong> to All Students &amp; Scholars ✨</div>
+    <div id="dossierKpiBar" class="kpi-bar"></div>
+    <div class="header-actions">
+        <button id="btnPrintDossier" type="button" class="action-btn" style="background:#00897b;">🖨️ Print / Save PDF</button>
+        <button id="btnCopyDossier" type="button" class="action-btn" style="background:#1565c0;">📋 Copy Visible Citations</button>
+        <button id="btnDownloadWord" type="button" class="action-btn" style="background:#4527a0;">📘 Download MS Word (.doc)</button>
     </div>
 </div>
 <div class="layout">
     <div class="panel">
-        <h2>🕸️ Interactive Concept Web</h2>
-        <canvas id="graphCanvas" width="520" height="380"></canvas>
-        <div id="statsSummary" style="margin-top:12px;"></div>
+        <div class="panel-top">
+            <h2>🕸️ Interactive Concept Web</h2>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button id="btnResetLayout" type="button" class="mini-btn">🔄 Reset Layout</button>
+                <button id="btnSaveGraphPng" type="button" class="mini-btn">🖼️ Save PNG</button>
+            </div>
+        </div>
+        <div class="graph-stage">
+            <canvas id="graphCanvas" width="560" height="420"></canvas>
+            <div id="graphTooltip" class="graph-tooltip"></div>
+        </div>
+        <div class="graph-hint">💡 <strong>Tip:</strong> Click any concept circle to filter its citations, click any connecting link line to inspect books mentioning <em>both</em> concepts together, or drag nodes to arrange your diagram.</div>
+        <div id="statsSummary" class="concept-chips"></div>
     </div>
     <div class="panel">
-        <h2>📖 Contextual Citations</h2>
+        <div class="panel-top">
+            <h2>📖 Contextual Citations</h2>
+            <span id="citationsCountLabel" style="font-size:12.5px; color:#8b949e;"></span>
+        </div>
         <div class="filter-bar">
-            <select id="termSelect" onchange="renderCitations()">
+            <select id="termSelect">
                 <option value="all">All Concepts ({len(records)})</option>
             </select>
-            <input type="text" id="localFilter" onkeyup="renderCitations()" placeholder="Filter inside citations or book titles..." style="flex:1;">
+            <input type="text" id="localFilter" placeholder="Filter inside citations, book titles, or folders..." style="flex:1; min-width:200px;">
+        </div>
+        <div id="activeFilterBar" class="active-filter-bar">
+            <span id="activeFilterText"></span>
+            <button id="clearGraphFilterBtn" type="button" class="mini-btn" style="border-color:#ffd54f; color:#ffd54f;">✕ Clear Filter</button>
         </div>
         <div id="citationsList"></div>
     </div>
 </div>
+<script>window.DOSSIER_DATA = {dossier_json};</script>
 <script>
-const GRAPH_DATA = {graph_json};
-const CITATIONS = {records_json};
-function esc(s) {{ return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }}
-function safeFileHref(u) {{ const s = String(u || "").trim(); return s.toLowerCase().startsWith("file://") ? esc(s) : "#"; }}
-function escapeRegex(s) {{ return String(s || "").replace(/[.*+?^${{}}()|[\\]\\\\]/g, "\\\\$&"); }}
-function copyTextSafe(text) {{
-    if (navigator.clipboard && navigator.clipboard.writeText) {{
-        return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-    }}
-    return fallbackCopy(text);
-}}
-function fallbackCopy(text) {{
-    return new Promise((resolve, reject) => {{
-        try {{
-            const ta = document.createElement("textarea");
-            ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-            document.body.appendChild(ta); ta.focus(); ta.select();
-            const ok = document.execCommand("copy");
-            document.body.removeChild(ta);
-            if (ok) resolve(); else reject(new Error("Copy failed"));
-        }} catch (e) {{ reject(e); }}
-    }});
-}}
-function drawConceptGraph() {{
-    const canvas = document.getElementById("graphCanvas");
-    const ctx = canvas.getContext("2d");
-    const W = canvas.width, H = canvas.height;
-    ctx.clearRect(0, 0, W, H);
-    const nodes = GRAPH_DATA.nodes, edges = GRAPH_DATA.edges;
-    const cx = W / 2, cy = H / 2, radius = Math.min(W, H) * 0.34, pos = {{}};
-    nodes.forEach((n, i) => {{
-        const angle = (2 * Math.PI * i) / Math.max(1, nodes.length) - Math.PI / 2;
-        pos[n.id] = {{ x: nodes.length === 1 ? cx : cx + radius * Math.cos(angle), y: nodes.length === 1 ? cy : cy + radius * Math.sin(angle), count: n.count }};
-    }});
-    edges.forEach(e => {{
-        const a = pos[e.source], b = pos[e.target];
-        if (!a || !b) return;
-        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-        ctx.strokeStyle = "rgba(88, 166, 255, 0.55)"; ctx.lineWidth = Math.min(10, 1.5 + e.weight * 0.8); ctx.stroke();
-        ctx.fillStyle = "#f0883e"; ctx.font = "bold 12px Segoe UI"; ctx.fillText(e.weight + " books", (a.x + b.x) / 2, (a.y + b.y) / 2);
-    }});
-    nodes.forEach(n => {{
-        const p = pos[n.id], r = Math.min(42, Math.max(20, 18 + Math.sqrt(n.count) * 2.5));
-        ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 2 * Math.PI); ctx.fillStyle = "#00897b"; ctx.fill();
-        ctx.lineWidth = 2; ctx.strokeStyle = "#80cbc4"; ctx.stroke();
-        ctx.fillStyle = "#ffffff"; ctx.font = "bold 14px Tahoma"; ctx.textAlign = "center"; ctx.fillText(n.id, p.x, p.y - 2);
-        ctx.font = "12px Segoe UI"; ctx.fillStyle = "#e0f2f1"; ctx.fillText("(" + n.count + ")", p.x, p.y + 15);
-    }});
-    document.getElementById("statsSummary").innerHTML = nodes.map(n => `<span class="badge">${{esc(n.id)}}: ${{n.count}} citations</span>`).join("");
-}}
-function initCitations() {{
-    const sel = document.getElementById("termSelect");
-    GRAPH_DATA.nodes.forEach(n => {{
-        const opt = document.createElement("option"); opt.value = n.id; opt.textContent = `${{n.id}} (${{n.count}})`; sel.appendChild(opt);
-    }});
-    drawConceptGraph(); renderCitations();
-}}
-function renderCitations() {{
-    const termVal = document.getElementById("termSelect").value;
-    const q = document.getElementById("localFilter").value.toLowerCase().trim();
-    const filtered = CITATIONS.filter(c => ((termVal === "all") || (c.term === termVal)) && (!q || c.title.toLowerCase().includes(q) || c.snippet.toLowerCase().includes(q)));
-    document.getElementById("citationsList").innerHTML = filtered.slice(0, 200).map(c => {{
-        const safeSnippet = esc(c.snippet).replace(new RegExp(escapeRegex(esc(c.term)), "gi"), m => `<mark>${{m}}</mark>`);
-        return `<div class="card"><div class="card-meta"><span>📕 <strong>${{esc(c.title)}}</strong> | Page: ${{esc(c.page)}}</span><a class="open-link" href="${{safeFileHref(c.url)}}" target="_blank">Open Page ↗</a></div><div class="snippet">${{safeSnippet}}</div></div>`;
-    }}).join("") || "<p style='color:#8b949e;'>No citations found.</p>";
-}}
-function getVisibleDossierCitations() {{
-    const termVal = document.getElementById("termSelect").value;
-    const q = document.getElementById("localFilter").value.toLowerCase().trim();
-    return CITATIONS.filter(c => ((termVal === "all") || (c.term === termVal)) && (!q || c.title.toLowerCase().includes(q) || c.snippet.toLowerCase().includes(q)));
-}}
-function copyDossierText() {{
-    const list = getVisibleDossierCitations();
-    const lines = list.map((c, idx) => `${{idx + 1}}. [${{c.term}}] ${{c.title}} (Page: ${{c.page}})\\n"${{c.snippet}}"\\n`);
-    copyTextSafe(lines.join("\\n")).then(() => alert(`Copied ${{list.length}} citations to clipboard!`));
-}}
-function downloadDossierWord() {{
-    const list = getVisibleDossierCitations();
-    const itemsHtml = list.map((c, idx) => `<p dir="auto"><strong>${{idx + 1}}. [${{esc(c.term)}}] ${{esc(c.title)}}</strong> (Page: ${{esc(c.page)}})<br>${{esc(c.snippet)}}</p><hr>`).join("");
-    const docHtml = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"></head><body><h2>Conceptual Concordance & Research Citations</h2>' + itemsHtml + '</body></html>';
-    const blob = new Blob(['\ufeff', docHtml], {{ type: 'application/msword;charset=utf-8' }});
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'Concordance_Citations_Dr_Farooq.doc';
-    a.click();
-}}
-window.onload = initCitations;
+{DOSSIER_VIEWER_SCRIPT}
 </script>
 </body>
 </html>"""
@@ -5155,23 +7056,54 @@ class ResearchStudioGUI:
         except tk.TclError:
             pass
 
-    def refresh_status_bar(self):
-        db = load_database()
+    def _apply_status_bar_stats(self, stats: dict):
         db_name = Path(DB_FILE).name
-        db_status = f"{len(db):,} Files [{db_name}]" if db else f"Empty [{db_name}]"
+        total = stats.get("total", 0)
+        db_status = f"{total:,} Files [{db_name}]" if total else f"Empty [{db_name}]"
         ocr_status = "Ready" if TESSERACT_READY else "Optional"
         try:
             self.status_lbl.config(text=f"Active DB: {db_status}  |  Urdu OCR: {ocr_status}  |  Data: {DATA_DIR}")
             if hasattr(self, "analytics_lbl"):
-                pdfs = sum(1 for v in db.values() if isinstance(v, dict) and v.get("type") == "pdf")
-                docs = sum(1 for v in db.values() if isinstance(v, dict) and v.get("type") in {"word", "presentation", "spreadsheet", "text", "ebook"})
-                media = sum(1 for v in db.values() if isinstance(v, dict) and v.get("type") in {"audio", "video", "image"})
-                total_gb = round(sum(float(v.get("size_mb") or 0) for v in db.values() if isinstance(v, dict)) / 1024.0, 2)
                 self.analytics_lbl.config(
-                    text=f"📊 Library Breakdown:  📕 PDFs: {pdfs:,}  |  📘 Docs/PPT: {docs:,}  |  🎬 Media: {media:,}  |  💾 Total Size: {total_gb} GB"
+                    text=(
+                        f"📊 Library Breakdown:  📕 PDFs: {stats.get('pdfs', 0):,}  |  "
+                        f"📘 Docs/PPT: {stats.get('docs', 0):,}  |  🎬 Media: {stats.get('media', 0):,}  |  "
+                        f"💾 Total Size: {stats.get('total_gb', 0.0)} GB"
+                    )
                 )
         except tk.TclError:
             pass
+
+    def refresh_status_bar(self):
+        stats = DB_INDEX.get_cached_stats_nowait()
+        if stats is not None:
+            self._apply_status_bar_stats(stats)
+            return
+        db_name = Path(DB_FILE).name
+        ocr_status = "Ready" if TESSERACT_READY else "Optional"
+        try:
+            self.status_lbl.config(text=f"Active DB: Loading [{db_name}]...  |  Urdu OCR: {ocr_status}  |  Data: {DATA_DIR}")
+            if hasattr(self, "analytics_lbl"):
+                self.analytics_lbl.config(text="📊 Library Breakdown: Loading database stats...")
+        except tk.TclError:
+            pass
+
+        def _warm():
+            loaded_stats = DB_INDEX.get_stats()
+            self._safe_ui(lambda: self._apply_status_bar_stats(loaded_stats))
+
+        threading.Thread(target=_warm, daemon=True).start()
+
+    def _refresh_banner_async(self, active_count=None):
+        def _bg():
+            try:
+                found = discover_existing_databases(deep=False)
+                cnt = active_count if active_count is not None else DB_INDEX.get_stats()["total"]
+                self._safe_ui(lambda: self._update_db_banner(found, cnt))
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _update_db_banner(self, found_list, active_count: int):
         self.discovered_dbs = found_list or []
@@ -5215,11 +7147,20 @@ class ResearchStudioGUI:
         def _discover():
             try:
                 found = discover_existing_databases(deep=False)
-                active_db = load_database()
-                active_cnt = len(active_db) if isinstance(active_db, dict) else 0
+                active_cnt = DB_INDEX.get_stats()["total"]
                 self._safe_ui(lambda: self._update_db_banner(found, active_cnt))
                 if active_cnt > 0:
                     self.log(f"Database ready: {Path(DB_FILE).name} ({active_cnt:,} indexed files).")
+                    if is_html_interface_stale() and not self.is_busy:
+                        self.log("Active DB or Studio template changed — auto-syncing My_Ultimate_Library.html...")
+                        try:
+                            db_data = load_database()
+                            if db_data:
+                                generate_html_interface(db_data)
+                                db_data.clear()
+                                self.log("My_Ultimate_Library.html auto-synced cleanly (ready in 0 sec).")
+                        except Exception as sync_err:
+                            self.log(f"Background HTML auto-sync note: {sync_err}")
                 elif found:
                     self.log(f"Auto-discovery found {len(found)} existing database profile(s): {found[0]['path']}")
                 else:
@@ -5240,8 +7181,7 @@ class ResearchStudioGUI:
         def _deep_discover():
             try:
                 found = discover_existing_databases(deep=True)
-                active_db = load_database()
-                active_cnt = len(active_db) if isinstance(active_db, dict) else 0
+                active_cnt = DB_INDEX.get_stats()["total"]
                 self._safe_ui(lambda: self._update_db_banner(found, active_cnt))
                 if found:
                     self.log(f"Database search complete: found {len(found)} library database(s).")
@@ -5372,7 +7312,7 @@ class ResearchStudioGUI:
         save_database({})
         generate_html_interface({})
         self.refresh_status_bar()
-        self._update_db_banner(discover_existing_databases(deep=False), 0)
+        self._refresh_banner_async(active_count=0)
         self.log(f"Created and switched to new empty database: {DB_FILE}")
         messagebox.showinfo("New Database Ready", f"Switched to new empty database:\n{DB_FILE}\n\nYou can now scan any folder or drive into this clean profile!")
 
@@ -5380,25 +7320,24 @@ class ResearchStudioGUI:
         if self.is_busy:
             messagebox.showinfo("Busy", "Another operation is currently in progress. Please wait.")
             return
-        db = load_database()
+        total_entries = DB_INDEX.get_stats()["total"]
         if not messagebox.askyesno(
             "Clear Active Database",
-            f"Are you sure you want to clear all {len(db):,} indexed entries from:\n{DB_FILE}\n\n"
+            f"Are you sure you want to clear all {total_entries:,} indexed entries from:\n{DB_FILE}\n\n"
             "(Your actual PDF/book files on disk will NOT be touched—only the index list is cleared.)",
         ):
             return
         save_database({})
         generate_html_interface({})
         self.refresh_status_bar()
-        self._update_db_banner(discover_existing_databases(deep=False), 0)
+        self._refresh_banner_async(active_count=0)
         self.log(f"Cleared active database: {DB_FILE}")
         messagebox.showinfo("Database Cleared", "Active database is now empty and ready for fresh scanning or import.")
 
     def clean_missing_files_gui(self):
         if self.is_busy:
             return
-        db = load_database()
-        if not db:
+        if DB_INDEX.get_stats()["total"] == 0:
             messagebox.showwarning("No Database", "Active database is empty.")
             return
         self.is_busy = True
@@ -5406,6 +7345,7 @@ class ResearchStudioGUI:
 
         def _clean_worker():
             try:
+                db = load_database()
                 online_roots = get_all_drives()
                 removed = 0
                 for p in list(db.keys()):
@@ -5416,7 +7356,9 @@ class ResearchStudioGUI:
                     save_database(db)
                     generate_html_interface(db)
                     self._safe_ui(self.refresh_status_bar)
-                    self._safe_ui(lambda: self._update_db_banner(discover_existing_databases(deep=False), len(db)))
+                    found = discover_existing_databases(deep=False)
+                    db_len = len(db)
+                    self._safe_ui(lambda: self._update_db_banner(found, db_len))
                 self.log(f"Cleaned {removed:,} missing/deleted file entries from database.")
             finally:
                 self.is_busy = False
@@ -5614,7 +7556,9 @@ class ResearchStudioGUI:
             self.log("Building Visual Library Studio HTML...")
             generate_html_interface(db)
             self._safe_ui(self.refresh_status_bar)
-            self._safe_ui(lambda: self._update_db_banner(discover_existing_databases(deep=False), len(db)))
+            found = discover_existing_databases(deep=False)
+            db_len = len(db)
+            self._safe_ui(lambda: self._update_db_banner(found, db_len))
             if not self.cancel_event.is_set():
                 webbrowser.open(path_to_file_uri(HTML_OUTPUT))
                 self.log("Studio launched in your default web browser!")
@@ -5644,8 +7588,10 @@ class ResearchStudioGUI:
                     )
                     return
                 set_active_db_file(Path(selected))
+                DB_INDEX.update_from_dict(data, Path(selected))
                 self._safe_ui(self.refresh_status_bar)
-                self._safe_ui(lambda: self._update_db_banner(discover_existing_databases(deep=False), count))
+                found = discover_existing_databases(deep=False)
+                self._safe_ui(lambda: self._update_db_banner(found, count))
                 self.log(f"Switched active database to {Path(selected).name} ({count:,} indexed files). Building Studio HTML...")
                 generate_html_interface(data)
                 data.clear()
@@ -5676,8 +7622,7 @@ class ResearchStudioGUI:
     def rebuild_studio_html(self):
         if self.is_busy:
             return
-        db = load_database()
-        if not db:
+        if DB_INDEX.get_stats()["total"] == 0:
             messagebox.showwarning("No Database", "No database found yet. Please run a scan first!")
             return
         self.is_busy = True
@@ -5685,6 +7630,7 @@ class ResearchStudioGUI:
 
         def _rebuild():
             try:
+                db = load_database()
                 self.log(f"Rebuilding Studio HTML for {len(db):,} items...")
                 generate_html_interface(db)
                 self.log("Studio HTML updated! Opening in browser...")
@@ -5696,8 +7642,37 @@ class ResearchStudioGUI:
         threading.Thread(target=_rebuild, daemon=True).start()
 
     def launch_existing_studio(self):
-        if not HTML_OUTPUT.is_file():
-            messagebox.showinfo("Not Built Yet", "Studio HTML not found. Click 'Rebuild Studio HTML' or run a scan first.")
+        stats_cnt = DB_INDEX.get_stats()["total"]
+        if not HTML_OUTPUT.is_file() or (stats_cnt > 0 and is_html_interface_stale()):
+            if stats_cnt == 0:
+                messagebox.showinfo("Not Built Yet", "Studio HTML not found. Click 'Rebuild Studio HTML' or run a scan first.")
+                return
+            if self.is_busy:
+                if HTML_OUTPUT.is_file():
+                    webbrowser.open(path_to_file_uri(HTML_OUTPUT))
+                    self.log("Opened existing Studio HTML (another task is busy).")
+                else:
+                    messagebox.showinfo("Busy", "Another operation is currently in progress. Please wait.")
+                return
+            self.is_busy = True
+            self._set_busy_ui(True, indeterminate=True)
+            self.log("Syncing Studio HTML with active database before opening...")
+
+            def _auto_sync_launch():
+                try:
+                    db = load_database()
+                    generate_html_interface(db)
+                    db.clear()
+                    self.log("Studio HTML synced! Opening in browser...")
+                    webbrowser.open(path_to_file_uri(HTML_OUTPUT))
+                except Exception as e:
+                    err_msg = str(e)
+                    self._safe_ui(lambda: messagebox.showerror("Launch Error", f"Could not sync Studio HTML:\n{err_msg}"))
+                finally:
+                    self.is_busy = False
+                    self._set_busy_ui(False)
+
+            threading.Thread(target=_auto_sync_launch, daemon=True).start()
             return
         webbrowser.open(path_to_file_uri(HTML_OUTPUT))
         self.log("Opened existing Visual Library Studio in browser (0 sec).")
@@ -5705,8 +7680,7 @@ class ResearchStudioGUI:
     def quarantine_duplicates_gui(self):
         if self.is_busy:
             return
-        db = load_database()
-        if not db:
+        if DB_INDEX.get_stats()["total"] == 0:
             messagebox.showwarning("No Database", "No database found.")
             return
         if not messagebox.askyesno("Quarantine Duplicates", "Move all verified SHA-256 duplicate files safely to 'Duplicate_Books_Quarantine' folder?"):
@@ -5716,6 +7690,7 @@ class ResearchStudioGUI:
 
         def _dup():
             try:
+                db = load_database()
                 QUARANTINE_FOLDER.mkdir(parents=True, exist_ok=True)
                 seen = {}
                 moved, saved_mb = 0, 0.0
@@ -5738,7 +7713,9 @@ class ResearchStudioGUI:
                 if moved > 0:
                     save_database(db)
                     self._safe_ui(self.refresh_status_bar)
-                    self._safe_ui(lambda: self._update_db_banner(discover_existing_databases(deep=False), len(db)))
+                    found = discover_existing_databases(deep=False)
+                    db_len = len(db)
+                    self._safe_ui(lambda: self._update_db_banner(found, db_len))
                 self.log(f"Quarantined {moved} verified duplicate files ({round(saved_mb, 2)} MB freed).")
             finally:
                 self.is_busy = False
@@ -5780,33 +7757,197 @@ class ResearchStudioGUI:
 
     def run_knowledge_graph_gui(self):
         if self.is_busy:
+            messagebox.showinfo("Busy", "Another operation is currently in progress. Please wait.")
             return
-        db = load_database()
-        if not db:
+        total_cnt = DB_INDEX.get_stats()["total"]
+        if total_cnt == 0:
             messagebox.showwarning("No Database", "Please scan your books first!")
             return
-        raw_terms = simpledialog.askstring(
-            "Conceptual Concordance & Knowledge Graph",
-            "Enter concepts or thinkers separated by commas\n(e.g. ردِ تشکیل, سوسئیر, معنی  OR  Marx, Hegel, History):",
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("🧠 Conceptual Concordance & Knowledge Graph Builder")
+        dlg.geometry("640x475")
+        dlg.minsize(560, 420)
+        dlg.configure(bg="#151a22")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        tk.Label(
+            dlg,
+            text="🧠 Build Conceptual Concordance & Knowledge Graph",
+            font=(UI_FONT, 12, "bold"),
+            fg="#b39ddb",
+            bg="#151a22",
+        ).pack(anchor="w", padx=16, pady=(14, 2))
+        tk.Label(
+            dlg,
+            text=f"Active archive: {Path(DB_FILE).name} ({total_cnt:,} items). Add 2+ concepts to plot co-occurrence links.",
+            font=(UI_FONT, 9),
+            fg="#90a4ae",
+            bg="#151a22",
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        step1 = tk.LabelFrame(
+            dlg,
+            text=" Step 1 · Concepts or Thinkers (comma-separated, Urdu or English) ",
+            font=(UI_FONT, 9, "bold"),
+            fg="#80cbc4",
+            bg="#11161d",
+            padx=12,
+            pady=8,
         )
-        if not raw_terms:
-            return
-        terms = [t.strip() for t in raw_terms.split(",") if t.strip()]
-        folder_kw = simpledialog.askstring("Optional Filter", "Filter by folder/book title keyword (or leave blank for ALL):") or ""
-        self.is_busy = True
-        self._set_busy_ui(True, indeterminate=True)
+        step1.pack(fill="x", padx=16, pady=(0, 8))
 
-        def _kg():
-            try:
-                count, dossier_uri = execute_concordance_search(terms, folder_kw, allow_live_ocr=False, log_cb=self.log)
-                if dossier_uri:
-                    self.log(f"Knowledge Graph compiled ({count} citations). Opening Dossier...")
-                    webbrowser.open(dossier_uri)
-            finally:
-                self.is_busy = False
-                self._set_busy_ui(False)
+        terms_var = tk.StringVar()
+        terms_entry = tk.Entry(
+            step1,
+            textvariable=terms_var,
+            font=(UI_FONT, 11),
+            bg="#0c0e12",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief="flat",
+        )
+        terms_entry.pack(fill="x", ipady=6)
 
-        threading.Thread(target=_kg, daemon=True).start()
+        preset_row = tk.Frame(step1, bg="#11161d")
+        preset_row.pack(fill="x", pady=(8, 0))
+        tk.Label(preset_row, text="Presets:", font=(UI_FONT, 8), fg="#8b949e", bg="#11161d").pack(side="left", padx=(0, 6))
+        for p_label, p_val in (
+            ("🕌 Urdu Literature", "تنقید, معنی, علامت"),
+            ("📜 Islamic Studies", "قرآن, حدیث, فقہ, تصوف"),
+            ("⚖️ Critical Theory", "Marx, Hegel, History, Ideology"),
+        ):
+            tk.Button(
+                preset_row,
+                text=p_label,
+                font=(UI_FONT, 8, "bold"),
+                bg="#1c2430",
+                fg="#cfd8dc",
+                activebackground="#2c384a",
+                activeforeground="#ffffff",
+                relief="flat",
+                cursor="hand2",
+                padx=8,
+                pady=3,
+                command=lambda v=p_val: terms_var.set(v),
+            ).pack(side="left", padx=(0, 6))
+
+        step2 = tk.LabelFrame(
+            dlg,
+            text=" Step 2 · Optional Folder / Title Filter ",
+            font=(UI_FONT, 9, "bold"),
+            fg="#80cbc4",
+            bg="#11161d",
+            padx=12,
+            pady=8,
+        )
+        step2.pack(fill="x", padx=16, pady=(0, 8))
+        filter_var = tk.StringVar()
+        tk.Entry(
+            step2,
+            textvariable=filter_var,
+            font=(UI_FONT, 10),
+            bg="#0c0e12",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief="flat",
+        ).pack(fill="x", ipady=5)
+
+        step3 = tk.LabelFrame(
+            dlg,
+            text=" Step 3 · Search Speed & Depth ",
+            font=(UI_FONT, 9, "bold"),
+            fg="#80cbc4",
+            bg="#11161d",
+            padx=12,
+            pady=8,
+        )
+        step3.pack(fill="x", padx=16, pady=(0, 10))
+        mode_var = tk.StringVar(value="fast" if total_cnt > 150 else "balanced")
+        live_ocr_var = tk.BooleanVar(value=False)
+
+        for m_val, m_txt in (
+            ("fast", "⚡ Instant (<1 sec) — Search titles, folders, notes, tags & OCR cache"),
+            ("balanced", "⚖️ Balanced (Recommended) — First 40 pages/PDF + Word, PPTX & Text"),
+            ("deep", "🔍 Deep Scan (All Pages) — Every page across matched files"),
+        ):
+            tk.Radiobutton(
+                step3,
+                text=m_txt,
+                variable=mode_var,
+                value=m_val,
+                bg="#11161d",
+                fg="#e4e6eb",
+                selectcolor="#0c0e12",
+                activebackground="#11161d",
+                activeforeground="#80cbc4",
+                font=(UI_FONT, 9),
+                anchor="w",
+            ).pack(fill="x", pady=1)
+
+        tk.Checkbutton(
+            step3,
+            text="Run live Urdu/English OCR on unindexed scanned PDFs (first 15 pages/book)",
+            variable=live_ocr_var,
+            bg="#11161d",
+            fg="#b0bec5",
+            selectcolor="#0c0e12",
+            activebackground="#11161d",
+            activeforeground="#80cbc4",
+            font=(UI_FONT, 8),
+            anchor="w",
+        ).pack(fill="x", pady=(6, 0))
+
+        btn_row = tk.Frame(dlg, bg="#151a22")
+        btn_row.pack(fill="x", padx=16, pady=(4, 12))
+
+        def _launch_build():
+            raw_val = terms_var.get().strip()
+            terms = [t.strip() for t in re.split(r"[,،]+", raw_val) if t.strip()]
+            if not terms:
+                messagebox.showwarning("Concepts Needed", "Please enter at least one concept or pick a preset.", parent=dlg)
+                return
+            sel_mode = mode_var.get()
+            folder_kw = filter_var.get().strip()
+            use_ocr = bool(live_ocr_var.get()) and sel_mode != "fast"
+            dlg.destroy()
+
+            self.is_busy = True
+            self.cancel_event.clear()
+            self._set_busy_ui(True, indeterminate=(sel_mode == "fast"))
+
+            def _kg():
+                try:
+                    count, dossier_uri = execute_concordance_search(
+                        terms,
+                        folder_kw=folder_kw,
+                        allow_live_ocr=use_ocr,
+                        log_cb=self.log,
+                        mode=sel_mode,
+                        cancel_event=self.cancel_event,
+                        progress_cb=lambda cur, tot, t_name: self._update_progress(
+                            cur, tot, f"Concordance ({cur}/{tot}): {t_name[:42]}"
+                        ),
+                    )
+                    if dossier_uri:
+                        prefix = "Stopped early — " if self.cancel_event.is_set() else ""
+                        self.log(f"{prefix}Knowledge Graph compiled ({count} citations, {sel_mode} mode). Opening Dossier...")
+                        webbrowser.open(dossier_uri)
+                finally:
+                    self.is_busy = False
+                    self._set_busy_ui(False)
+
+            threading.Thread(target=_kg, daemon=True).start()
+
+        cancel_btn = self._make_button(btn_row, "✖", "Cancel", "#37474f", dlg.destroy, compact=True)
+        cancel_btn.pack(side="right", padx=(8, 0))
+        build_btn = self._make_button(btn_row, "🚀", "Build Knowledge Graph", "#5e35b1", _launch_build, compact=True)
+        build_btn.pack(side="right")
+
+        dlg.bind("<Return>", lambda _e: _launch_build())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        terms_entry.focus_set()
 
     def run_ocr_gui(self):
         if self.is_busy:

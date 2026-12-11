@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ import tempfile
 import threading
 import tkinter as tk
 import unittest
+from unittest import mock
 import urllib.parse
 
 # Ensure src/ is importable when running unittest from repository root
@@ -63,8 +66,26 @@ class IsolatedAppEnvMixin:
         app.QUARANTINE_FOLDER = base / "Duplicate_Books_Quarantine"
         app.TESSDATA_DIR = base / "tessdata"
         app.BRIDGE_TOKEN = app.get_or_create_bridge_token()
+        app.DB_INDEX.invalidate()
+        with app.MUPDF_LOCK:
+            for _, (_, doc) in list(app.PDF_CACHE._docs.items()):
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+            app.PDF_CACHE._docs.clear()
+            app.PDF_CACHE._pages.clear()
 
     def _teardown_isolated_app(self):
+        self.app.DB_INDEX.invalidate()
+        with self.app.MUPDF_LOCK:
+            for _, (_, doc) in list(self.app.PDF_CACHE._docs.items()):
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+            self.app.PDF_CACHE._docs.clear()
+            self.app.PDF_CACHE._pages.clear()
         for k, val in self._saved_attrs.items():
             setattr(self.app, k, val)
         if self._prev_data_dir is None:
@@ -710,6 +731,630 @@ class TestGuiSmoke(IsolatedAppEnvMixin, unittest.TestCase):
             self.assertIn("Sample hint", gui.live_action_lbl.cget("text"))
         finally:
             root.destroy()
+
+
+class TestReaderAndPerformance(IsolatedAppEnvMixin, unittest.TestCase):
+    def setUp(self):
+        self._setup_isolated_app()
+        self.node_bin = shutil.which("node")
+
+    def tearDown(self):
+        self._teardown_isolated_app()
+
+    def test_db_index_cache_avoids_repeated_disk_parses(self):
+        base = Path(self._tmp.name)
+        sample_pdf = base / "BookOne.pdf"
+        sample_pdf.write_bytes(b"%PDF-1.4")
+        db_payload = {
+            str(sample_pdf): {
+                "title": "Book One",
+                "path": str(sample_pdf),
+                "folder": base.name,
+                "type": "pdf",
+                "size_mb": 2.0,
+                "mtime": 1700000000.0,
+                "thumb": "svg:abc",
+            }
+        }
+        # Write directly without warming DB_INDEX so we measure cold load
+        self.app.DB_FILE.write_text(json.dumps(db_payload), encoding="utf-8")
+        self.app.DB_INDEX.invalidate()
+
+        real_load = json.load
+        with mock.patch.object(self.app.json, "load", wraps=real_load) as spy_load:
+            for _ in range(10):
+                self.assertEqual(self.app.DB_INDEX.find_key(str(sample_pdf)), str(sample_pdf))
+                # Case-variant check on Windows / normpath
+                self.assertEqual(self.app.DB_INDEX.find_key(str(base / "." / "BookOne.pdf")), str(sample_pdf))
+            self.assertEqual(spy_load.call_count, 1)
+
+            # Updating via save_database keeps DB_INDEX warm with zero extra json.load calls
+            sample_pdf2 = base / "BookTwo.pdf"
+            sample_pdf2.write_bytes(b"%PDF-1.4")
+            db_payload[str(sample_pdf2)] = {
+                "title": "Book Two",
+                "path": str(sample_pdf2),
+                "folder": base.name,
+                "type": "pdf",
+                "size_mb": 1.0,
+                "mtime": 1700000001.0,
+                "thumb": "svg:def",
+            }
+            self.app.save_database(db_payload)
+            self.assertEqual(self.app.DB_INDEX.find_key(str(sample_pdf2)), str(sample_pdf2))
+            self.assertEqual(self.app.DB_INDEX.get_stats()["total"], 2)
+            self.assertEqual(spy_load.call_count, 1)
+
+    def test_pdf_page_cache_caps_oversized_page_dimensions(self):
+        import pymupdf
+        from PIL import Image
+
+        pdf_path = Path(self._tmp.name) / "oversized_scan.pdf"
+        doc = pymupdf.open()
+        doc.new_page(width=3000, height=4000)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        page_out, total_pages, img_b64 = self.app.PDF_CACHE.render_page(str(pdf_path), 1)
+        self.assertEqual(page_out, 1)
+        self.assertEqual(total_pages, 1)
+        img = Image.open(io.BytesIO(base64.b64decode(img_b64)))
+        self.assertLessEqual(max(img.width, img.height), 1800)
+
+    def test_reader_book_switch_cancels_stale_responses(self):
+        if not self.node_bin:
+            self.skipTest("Node.js not installed")
+
+        base = Path(self._tmp.name)
+        pdf_a = base / "Book_A.pdf"
+        pdf_b = base / "Book_B.pdf"
+        pdf_a.write_bytes(b"%PDF-1.4")
+        pdf_b.write_bytes(b"%PDF-1.4")
+
+        self.app.generate_html_interface(
+            {
+                str(pdf_a): {
+                    "title": "Book Alpha",
+                    "path": str(pdf_a),
+                    "folder": "Test",
+                    "type": "pdf",
+                    "pages": 10,
+                    "size_mb": 1.0,
+                    "mtime": 1700000000.0,
+                    "thumb": "svg:abc",
+                },
+                str(pdf_b): {
+                    "title": "Book Beta",
+                    "path": str(pdf_b),
+                    "folder": "Test",
+                    "type": "pdf",
+                    "pages": 12,
+                    "size_mb": 1.0,
+                    "mtime": 1700000001.0,
+                    "thumb": "svg:def",
+                },
+            }
+        )
+        html_src = self.app.HTML_OUTPUT.read_text(encoding="utf-8")
+        main_script = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html_src, flags=re.DOTALL)[-1]
+        main_js = base / "reader_switch_main.js"
+        main_js.write_text(main_script, encoding="utf-8")
+
+        probe = base / "test_reader_switch.js"
+        probe.write_text(
+            r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+function makeClassList() {
+    const s = new Set();
+    return {
+        toggle(c, f) { if (f === undefined) { if (s.has(c)) { s.delete(c); return false; } s.add(c); return true; } if (f) s.add(c); else s.delete(c); return !!f; },
+        add(c) { s.add(c); },
+        remove(c) { s.delete(c); },
+        contains(c) { return s.has(c); }
+    };
+}
+function makeEl(id, extra = {}) {
+    return Object.assign({
+        id,
+        innerHTML: "",
+        innerText: "",
+        href: "",
+        scrollTop: 0,
+        style: {},
+        classList: makeClassList(),
+        addEventListener() {},
+        querySelectorAll() { return []; },
+        closest() { return null; }
+    }, extra);
+}
+
+const els = {
+    selectAreaBtn: makeEl("selectAreaBtn"),
+    zoomLabelBtn: makeEl("zoomLabelBtn"),
+    readerBookTitle: makeEl("readerBookTitle"),
+    readerExternalLink: makeEl("readerExternalLink"),
+    readerQuoteBox: makeEl("readerQuoteBox"),
+    croppedImgPreview: makeEl("croppedImgPreview"),
+    bookLeftPage: makeEl("bookLeftPage"),
+    bookRightPage: makeEl("bookRightPage"),
+    bookViewport: makeEl("bookViewport"),
+    bookPagesFrame: makeEl("bookPagesFrame"),
+    dirToggleBtn: makeEl("dirToggleBtn"),
+    spreadToggleBtn: makeEl("spreadToggleBtn"),
+    bookReaderOverlay: makeEl("bookReaderOverlay"),
+    readerPageBadge: makeEl("readerPageBadge"),
+    resumeBookBtn: makeEl("resumeBookBtn"),
+    readerStage: makeEl("readerStage")
+};
+
+let bookAFetches = [];
+let bookBFetches = [];
+
+function fakeFetch(url, opts) {
+    return new Promise((resolve, reject) => {
+        const u = new URL(url);
+        const path = u.searchParams.get("path") || "";
+        const page = parseInt(u.searchParams.get("page") || "1", 10);
+        const signal = opts && opts.signal;
+        if (signal && signal.aborted) {
+            const e = new Error("Aborted"); e.name = "AbortError";
+            return reject(e);
+        }
+        const entry = { path, page, signal, resolve, reject };
+        if (signal) {
+            signal.addEventListener("abort", () => {
+                const e = new Error("Aborted"); e.name = "AbortError";
+                reject(e);
+            }, { once: true });
+        }
+        if (path.includes("Book_A.pdf")) bookAFetches.push(entry);
+        else bookBFetches.push(entry);
+    });
+}
+
+const storage = new Map();
+const ctx = {
+    window: {
+        LIBRARY_BOOKS: [
+            { id: 0, t: "Book Alpha", p: process.argv[3], u: "file:///Book_A.pdf", f: "Test", tp: "pdf", pg: 10, on: 1, sn: "" },
+            { id: 1, t: "Book Beta", p: process.argv[4], u: "file:///Book_B.pdf", f: "Test", tp: "pdf", pg: 12, on: 1, sn: "" }
+        ],
+        innerWidth: 800,
+        addEventListener() {}
+    },
+    document: {
+        getElementById(id) { return els[id] || null; },
+        querySelectorAll() { return []; },
+        addEventListener() {}
+    },
+    localStorage: {
+        getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+        setItem(k, v) { storage.set(k, String(v)); },
+        removeItem(k) { storage.delete(k); }
+    },
+    fetch: fakeFetch,
+    AbortController,
+    URLSearchParams,
+    Intl,
+    Map,
+    Set,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    Math,
+    String,
+    Object,
+    Array,
+    JSON,
+    parseInt
+};
+ctx.window.window = ctx.window;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+
+(async () => {
+    // 1. Open Book Alpha (leaves slow fetch pending)
+    vm.runInContext("openClassicBookReader(0);", ctx);
+    assert.strictEqual(els.readerBookTitle.innerText, "Book Alpha");
+    assert.ok(els.bookLeftPage.innerHTML.includes("Loading"));
+    assert.strictEqual(bookAFetches.length, 1);
+    const staleA = bookAFetches[0];
+
+    // 2. Immediately switch to Book Beta while Book Alpha is still in flight
+    vm.runInContext("openClassicBookReader(1);", ctx);
+    assert.strictEqual(els.readerBookTitle.innerText, "Book Beta");
+    assert.strictEqual(staleA.signal.aborted, true, "Book A fetch must be aborted on switch");
+    assert.strictEqual(bookBFetches.length, 1);
+
+    // 3. Resolve Book Beta page 1
+    bookBFetches[0].resolve({
+        json: async () => ({ status: "ok", page: 1, total_pages: 12, img: "QkVUQV9QQUdFXzE=" })
+    });
+    await new Promise(r => setTimeout(r, 30));
+
+    // Even if stale Book A somehow tries to resolve late, Book B must stay intact
+    try {
+        staleA.resolve({
+            json: async () => ({ status: "ok", page: 1, total_pages: 10, img: "QUxQSEFfU1RBTEU=" })
+        });
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, 30));
+
+    assert.strictEqual(els.readerBookTitle.innerText, "Book Beta");
+    assert.ok(els.bookLeftPage.innerHTML.includes("QkVUQV9QQUdFXzE="));
+    assert.ok(!els.bookLeftPage.innerHTML.includes("QUxQSEFfU1RBTEU="));
+    // Clean up any scheduled prefetch timer
+    vm.runInContext("closeBookReader();", ctx);
+})().catch(err => { console.error(err); process.exit(1); });
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [self.node_bin, str(probe), str(main_js), str(pdf_a), str(pdf_b)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"Reader book-switch test failed:\n{res.stderr}\n{res.stdout}")
+
+    def test_html_staleness_and_bridge_rebuild(self):
+        base = Path(self._tmp.name)
+        pdf_a = base / "Alpha.pdf"
+        pdf_a.write_bytes(b"%PDF-1.4")
+        pdf_b = base / "Beta.pdf"
+        pdf_b.write_bytes(b"%PDF-1.4")
+
+        db_one = {
+            str(pdf_a): {
+                "title": "Alpha",
+                "path": str(pdf_a),
+                "folder": "Test",
+                "type": "pdf",
+                "size_mb": 0.5,
+                "mtime": 1700000000.0,
+                "thumb": "svg:a",
+            }
+        }
+        self.app.save_database(db_one)
+        self.assertTrue(self.app.is_html_interface_stale())
+
+        self.app.generate_html_interface(db_one)
+        self.assertFalse(self.app.is_html_interface_stale())
+
+        html_text = self.app.HTML_OUTPUT.read_text(encoding="utf-8")
+        self.assertIn(self.app.get_studio_html_marker(), html_text)
+        self.assertIn('name="studio-db-sig"', html_text)
+
+        if self.node_bin:
+            scripts = re.findall(r"<script>([\s\S]*?)</script>", html_text)
+            self.assertGreaterEqual(len(scripts), 1)
+            for idx, scr in enumerate(scripts):
+                js_file = base / f"studio_script_{idx}.js"
+                js_file.write_text(scr, encoding="utf-8")
+                chk = subprocess.run([self.node_bin, "--check", str(js_file)], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, msg=f"Studio JS syntax error:\n{chk.stderr}")
+
+        # Older HTML missing STUDIO_HTML_VERSION marker is flagged stale
+        self.app.HTML_OUTPUT.write_text("<html><head><title>Old</title></head><body></body></html>", encoding="utf-8")
+        self.assertTrue(self.app.is_html_interface_stale())
+
+        self.app.generate_html_interface(db_one)
+        self.assertFalse(self.app.is_html_interface_stale())
+
+        # Adding an entry to DB makes HTML stale until rebuilt via bridge
+        db_two = dict(db_one)
+        db_two[str(pdf_b)] = {
+            "title": "Beta",
+            "path": str(pdf_b),
+            "folder": "Test",
+            "type": "pdf",
+            "size_mb": 0.7,
+            "mtime": 1700000001.0,
+            "thumb": "svg:b",
+        }
+        self.app.save_database(db_two)
+        self.assertTrue(self.app.is_html_interface_stale())
+
+        srv = self.app.ThreadedBridgeServer(("127.0.0.1", 0), self.app.StudioBridgeHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        token = self.app.BRIDGE_TOKEN
+        try:
+            def _req(method, path, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                hdrs = {"X-Studio-Token": token, "Origin": "null", "Content-Type": "application/json"}
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                return resp.status, data
+
+            st, ping_before = _req("GET", "/ping")
+            self.assertEqual(st, 200)
+            self.assertEqual(ping_before["db_count"], 2)
+            self.assertTrue(ping_before["html_stale"])
+
+            st, reb = _req("POST", "/rebuild_html", body="{}")
+            self.assertEqual(st, 200)
+            self.assertEqual(reb["status"], "ok")
+            self.assertEqual(reb["db_count"], 2)
+            self.assertFalse(self.app.is_html_interface_stale())
+
+            st, ping_after = _req("GET", "/ping")
+            self.assertEqual(st, 200)
+            self.assertFalse(ping_after["html_stale"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_concordance_fast_balanced_modes_and_async_bridge(self):
+        import time as _time
+        import pymupdf
+
+        base = Path(self._tmp.name)
+        doc_shared = base / "shared_concepts.pdf"
+        doc_long = base / "long_book.pdf"
+        missing_meta_pdf = base / "offline_meta_only.pdf"
+
+        d1 = pymupdf.open()
+        p1 = d1.new_page()
+        p1.insert_text((72, 72), "Marx discussed historical materialism in detail.")
+        p2 = d1.new_page()
+        p2.insert_text((72, 72), "Hegel philosophy connects to dialectics here.")
+        d1.save(str(doc_shared))
+        d1.close()
+
+        d2 = pymupdf.open()
+        for idx in range(44):
+            pg = d2.new_page()
+            if idx == 42:
+                pg.insert_text((72, 72), "DeepOnlyToken appears only on page 43.")
+            else:
+                pg.insert_text((72, 72), f"Filler chapter page {idx + 1}.")
+        d2.save(str(doc_long))
+        d2.close()
+
+        self.app.save_database(
+            {
+                str(doc_shared): {
+                    "title": "Shared Concepts",
+                    "path": str(doc_shared),
+                    "folder": "Theory",
+                    "type": "pdf",
+                    "size_mb": 0.2,
+                    "mtime": 1700000000.0,
+                    "thumb": "svg:s",
+                },
+                str(doc_long): {
+                    "title": "Long Monograph",
+                    "path": str(doc_long),
+                    "folder": "Theory",
+                    "type": "pdf",
+                    "size_mb": 1.2,
+                    "mtime": 1700000001.0,
+                    "thumb": "svg:l",
+                },
+                str(missing_meta_pdf): {
+                    "title": "Classical Iqbal Studies",
+                    "path": str(missing_meta_pdf),
+                    "folder": "Urdu",
+                    "type": "pdf",
+                    "snippet": "Reflections on Iqbal and selfhood",
+                    "tag": "Poetry",
+                    "note": "Important reference",
+                    "size_mb": 0.9,
+                    "mtime": 1700000002.0,
+                    "thumb": "svg:i",
+                },
+            }
+        )
+        self.app.save_database(
+            {f"{missing_meta_pdf}::p3": "Scanned Urdu archive discussing Iqbal and Hegel together."},
+            self.app.OCR_CACHE_FILE,
+        )
+
+        # 1. Fast mode searches metadata + OCR cache instantaneously (even without file on disk)
+        fast_cnt, fast_uri = self.app.execute_concordance_search(["Iqbal", "Hegel"], mode="fast")
+        self.assertGreaterEqual(fast_cnt, 2)
+        self.assertIsNotNone(fast_uri)
+
+        # 2. Balanced mode caps PDFs at max_pages_per_pdf=40 (page 43 skipped)
+        bal_cnt, _ = self.app.execute_concordance_search(["DeepOnlyToken"], mode="balanced", max_pages_per_pdf=40)
+        self.assertEqual(bal_cnt, 0)
+
+        # 3. Deep mode scans all pages (finds page 43)
+        deep_cnt, _ = self.app.execute_concordance_search(["DeepOnlyToken"], mode="deep")
+        self.assertEqual(deep_cnt, 1)
+
+        # 4. Async bridge endpoint with scoped paths + progress polling
+        srv = self.app.ThreadedBridgeServer(("127.0.0.1", 0), self.app.StudioBridgeHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        token = self.app.BRIDGE_TOKEN
+        try:
+            def _req(method, path, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                hdrs = {"X-Studio-Token": token, "Origin": "null", "Content-Type": "application/json"}
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                return resp.status, data
+
+            with mock.patch.object(self.app.webbrowser, "open") as mock_open:
+                st, start_res = _req(
+                    "POST",
+                    "/run_concordance",
+                    body=json.dumps({
+                        "terms": "Marx، Hegel",
+                        "mode": "balanced",
+                        "paths": [str(doc_shared), str(base / "unauthorized.pdf")],
+                        "async": "1",
+                    }),
+                )
+                self.assertEqual(st, 200)
+                self.assertIn("job_id", start_res)
+                job_id = start_res["job_id"]
+
+                deadline = _time.monotonic() + 8.0
+                final_status = None
+                while _time.monotonic() < deadline:
+                    st_code, st_data = _req("GET", "/concordance_status")
+                    self.assertEqual(st_code, 200)
+                    if st_data.get("job_id") == job_id and not st_data.get("running"):
+                        final_status = st_data
+                        break
+                    _time.sleep(0.05)
+
+                self.assertIsNotNone(final_status, "Async concordance job did not finish within timeout")
+                self.assertEqual(final_status["status"], "done")
+                self.assertGreaterEqual(final_status["count"], 2)
+                mock_open.assert_called_once()
+        finally:
+            self.app.cancel_concordance_job()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_dossier_interactive_graph_and_cooccurrence_filter(self):
+        if not self.node_bin:
+            self.skipTest("Node.js not installed")
+
+        base = Path(self._tmp.name)
+        b1 = base / "both_concepts.txt"
+        b2 = base / "marx_only.txt"
+        b3 = base / "iqbal_only.txt"
+        b1.write_text("Marx wrote on historical change. Later Hegel inspired critical method.", encoding="utf-8")
+        b2.write_text("Marx economic manuscripts alone.", encoding="utf-8")
+        b3.write_text("Iqbal philosophy of action and poetry.", encoding="utf-8")
+
+        self.app.save_database(
+            {
+                str(b1): {"title": "Shared Dialogue", "path": str(b1), "folder": "A", "type": "text", "size_mb": 0.01, "mtime": 1700000000.0, "thumb": "svg:1"},
+                str(b2): {"title": "Economic Notes", "path": str(b2), "folder": "A", "type": "text", "size_mb": 0.01, "mtime": 1700000001.0, "thumb": "svg:2"},
+                str(b3): {"title": "Khudi Discourse", "path": str(b3), "folder": "B", "type": "text", "size_mb": 0.01, "mtime": 1700000002.0, "thumb": "svg:3"},
+            }
+        )
+
+        cnt, _ = self.app.execute_concordance_search(["Marx", "Hegel", "Iqbal"], mode="balanced")
+        self.assertGreaterEqual(cnt, 4)
+        dossier_html = self.app.DOSSIER_OUTPUT.read_text(encoding="utf-8")
+
+        scripts = re.findall(r"<script>([\s\S]*?)</script>", dossier_html)
+        self.assertEqual(len(scripts), 2)
+        for idx, scr in enumerate(scripts):
+            js_file = base / f"dossier_script_{idx}.js"
+            js_file.write_text(scr, encoding="utf-8")
+            chk = subprocess.run([self.node_bin, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, msg=f"Dossier JS syntax error:\n{chk.stderr}")
+
+        probe = base / "probe_dossier.js"
+        probe.write_text(
+            r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+function makeEl(id) {
+    return {
+        id,
+        value: id === "termSelect" ? "all" : "",
+        innerHTML: "",
+        innerText: "",
+        style: {},
+        children: [],
+        width: 560,
+        height: 420,
+        classList: {
+            _s: new Set(),
+            add(c) { this._s.add(c); },
+            remove(c) { this._s.delete(c); },
+            toggle(c, on) { if (on) this._s.add(c); else this._s.delete(c); },
+            contains(c) { return this._s.has(c); }
+        },
+        appendChild(ch) { this.children.push(ch); },
+        addEventListener() {},
+        querySelectorAll() { return []; },
+        getBoundingClientRect() { return { left: 0, top: 0, width: 560, height: 420 }; },
+        getContext() {
+            return {
+                save() {}, restore() {}, scale() {}, clearRect() {},
+                beginPath() {}, moveTo() {}, lineTo() {}, arc() {},
+                roundRect() {}, fill() {}, stroke() {}, fillText() {},
+                measureText(t) { return { width: String(t || "").length * 7 }; }
+            };
+        }
+    };
+}
+
+const els = {
+    graphCanvas: makeEl("graphCanvas"),
+    graphTooltip: makeEl("graphTooltip"),
+    statsSummary: makeEl("statsSummary"),
+    dossierKpiBar: makeEl("dossierKpiBar"),
+    termSelect: makeEl("termSelect"),
+    localFilter: makeEl("localFilter"),
+    activeFilterBar: makeEl("activeFilterBar"),
+    activeFilterText: makeEl("activeFilterText"),
+    clearGraphFilterBtn: makeEl("clearGraphFilterBtn"),
+    citationsCountLabel: makeEl("citationsCountLabel"),
+    citationsList: makeEl("citationsList"),
+    btnResetLayout: makeEl("btnResetLayout"),
+    btnSaveGraphPng: makeEl("btnSaveGraphPng"),
+    btnPrintDossier: makeEl("btnPrintDossier"),
+    btnCopyDossier: makeEl("btnCopyDossier"),
+    btnDownloadWord: makeEl("btnDownloadWord")
+};
+
+const ctx = {
+    window: { devicePixelRatio: 1, addEventListener() {} },
+    document: {
+        readyState: "complete",
+        getElementById(id) { return els[id] || null; },
+        querySelectorAll() { return []; },
+        createElement(tag) { return makeEl(tag); },
+        addEventListener() {}
+    },
+    navigator: {},
+    Map, Set, Array, Object, String, Number, Math, RegExp, JSON, Promise, Error
+};
+ctx.window.window = ctx.window;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
+vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), ctx);
+
+const api = ctx.window.__DOSSIER_TEST_API__;
+assert.ok(api, "__DOSSIER_TEST_API__ must be exposed");
+const allVisible = api.getVisibleCitations();
+assert.ok(allVisible.length >= 4);
+
+// 1. Node click filters to Iqbal only
+api.selectNode("Iqbal");
+const iqbalOnly = api.getVisibleCitations();
+assert.strictEqual(iqbalOnly.length, 1);
+assert.strictEqual(iqbalOnly[0].title, "Khudi Discourse");
+
+// 2. Edge click filters to shared co-occurrence books for Marx <-> Hegel ONLY
+api.selectEdge("Marx", "Hegel");
+const edgeFiltered = api.getVisibleCitations();
+assert.strictEqual(edgeFiltered.length, 2, "Only the shared book citations should appear");
+assert.ok(edgeFiltered.every(c => c.title === "Shared Dialogue"));
+assert.ok(els.activeFilterBar.classList.contains("open"));
+
+// 3. Clear resets cleanly
+api.clearGraphFilter();
+assert.strictEqual(api.getVisibleCitations().length, allVisible.length);
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [self.node_bin, str(probe), str(base / "dossier_script_0.js"), str(base / "dossier_script_1.js")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"Dossier VM filter test failed:\n{res.stderr}\n{res.stdout}")
 
 
 if __name__ == "__main__":
